@@ -368,6 +368,87 @@ fn infer_node(node: &st::Node, shapes: &ScopeShapes, level: Level, at: &str, pro
     }
 }
 
+/// A lambda the program text writes, and the shapes of the rows it reads.
+pub struct WrittenSlot {
+    /// The byte offset of the lambda's pattern in the program text.
+    pub at: usize,
+    /// The rows the lambda reads; its `input` is their tuple.
+    pub rows: Vec<Shape>,
+    scope: std::sync::Arc<corgi::Scope>,
+}
+
+impl WrittenSlot {
+    /// The shape `text` gives at this slot's rows. `text` is a corgi program over `input`, the
+    /// tuple of the rows, such as `let (k, v) = input in v`, read in the scope the slot was
+    /// written in, so it may use the program's enums and functions.
+    pub fn shape_of(&self, text: &str) -> Result<Shape, String> {
+        let graph = corgi::parse_ml_in(text, &self.scope)?;
+        corgi::shape_of(&graph, &Shape::Prod(self.rows.clone()))
+    }
+}
+
+/// Every lambda of `program` that its text writes and whose rows are known, in text order.
+/// Read it on a program as lowered: passes may rewrite a lambda in place.
+pub fn written_slots(program: &st::Program, shapes: &ScopeShapes) -> Vec<WrittenSlot> {
+    fn walk(s: &st::Scope, shapes: &ScopeShapes, out: &mut Vec<WrittenSlot>) {
+        for (item, item_shapes) in s.items.iter().zip(&shapes.items) {
+            match (item, item_shapes) {
+                (st::Item::Op(node), _) => {
+                    for (lambda, rows) in node_slots(node, shapes) {
+                        if let Some(written) = &lambda.written {
+                            out.push(WrittenSlot { at: written.at, rows, scope: std::sync::Arc::clone(&written.scope) });
+                        }
+                    }
+                }
+                (st::Item::Sub(child), ItemShapes::Sub(child_shapes)) => walk(child, child_shapes, out),
+                (st::Item::Sub(_), ItemShapes::Op(_)) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&program.root, shapes, &mut out);
+    out.sort_by_key(|s| s.at);
+    out
+}
+
+/// Each slot of `node` whose rows are known, with the rows `infer_node` types it at. A linear
+/// chain's slots are known up to and including the first that does not type.
+fn node_slots<'a>(node: &'a st::Node, shapes: &ScopeShapes) -> Vec<(&'a Lambda, Vec<Shape>)> {
+    match node {
+        st::Node::Linear { input, ops } => {
+            let Some(c) = shapes.of(input) else { return Vec::new() };
+            let level = Level::root(c.time);
+            let (mut row, mut out) = (Some((c.key, c.val)), Vec::new());
+            for op in ops {
+                let Some((k, v)) = row else { break };
+                if let LinearOp::Project(l) | LinearOp::Filter(l) | LinearOp::FlatMap(l) | LinearOp::JoinFunction(l) = op {
+                    out.push((l, vec![k.clone(), v.clone()]));
+                }
+                row = linear_shapes(std::slice::from_ref(op), k, v, level).ok().and_then(|mut steps| steps.pop());
+            }
+            out
+        }
+        st::Node::Join { left, right, projection } => match (shapes.of(left), shapes.of(right)) {
+            (Some(l), Some(r)) => vec![(projection, vec![l.key, l.val, r.val])],
+            _ => Vec::new(),
+        },
+        st::Node::HalfJoin { stream, arrangement, projection, .. } => match (shapes.of(stream), shapes.of(arrangement)) {
+            (Some(s), Some(a)) => match &s.val {
+                Shape::Prod(fs) if fs.len() == 2 && fs[1] == time_shape(Level::root(s.time)) => {
+                    vec![(projection, vec![s.key.clone(), fs[0].clone(), a.val])]
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        st::Node::Reduce { input, reducer: Reducer::Expr(lambda), .. } => match shapes.of(input) {
+            Some(c) => vec![(lambda, vec![c.key, Shape::List(Box::new(Shape::Prod(vec![c.val, Shape::Int])))])],
+            None => Vec::new(),
+        },
+        st::Node::Concat(_) | st::Node::Arrange(_) | st::Node::Inspect { .. } => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +482,51 @@ mod tests {
             assert!(problems.unknown.is_empty() && problems.conflicts.is_empty(), "{problems:?}");
             assert_eq!(shapes.exports[0], Some(CollShape::new(Shape::Int, Shape::Int, Level::root(1))));
         }
+    }
+
+    #[test]
+    fn written_slots_place_each_lambda_at_its_pattern_with_its_rows() {
+        let p = lower::lower_tree(parse::pipe::parse(REACH));
+        let (shapes, problems) = infer(&p, &|_| None, 1);
+        assert!(problems.unknown.is_empty() && problems.conflicts.is_empty(), "{problems:?}");
+        let slots = written_slots(&p, &shapes);
+        let int1 = || Shape::Prod(vec![Shape::Int]);
+        let expected = [
+            ("((src, dst), ())", vec![Shape::Prod(vec![Shape::Int, Shape::Int]), Shape::Unit]),
+            ("((n), ())", vec![int1(), Shape::Unit]),
+            ("(_, _, dst)", vec![int1(), Shape::Unit, int1()]),
+            ("_ -> ((), ())", vec![int1(), Shape::Unit]),
+        ];
+        let got: Vec<_> = slots.iter().map(|s| (s.at, s.rows.clone())).collect();
+        let want: Vec<_> = expected.iter().map(|(pattern, rows)| (REACH.find(pattern).unwrap(), rows.clone())).collect();
+        assert_eq!(got, want);
+
+        let join = &slots[2];
+        assert_eq!(join.shape_of("let (_, _, dst) = input in dst"), Ok(int1()));
+        assert_eq!(join.shape_of("let row = input in row"), Ok(Shape::Prod(vec![int1(), Shape::Unit, int1()])));
+    }
+
+    #[test]
+    fn value_and_delay_slots_keep_their_written_lambdas_place() {
+        let text = "let p = input 0 : (int, int) | value((a, b) -> (a, b) add) | delay((_, s) -> s);";
+        let p = lower::lower_tree(parse::pipe::parse(text));
+        let (shapes, problems) = infer(&p, &|_| None, 1);
+        assert!(problems.unknown.is_empty() && problems.conflicts.is_empty(), "{problems:?}");
+        let got: Vec<_> = written_slots(&p, &shapes).into_iter().map(|s| (s.at, s.rows)).collect();
+        let rows = vec![Shape::Int, Shape::Int];
+        assert_eq!(got, [(text.find("(a, b) ->").unwrap(), rows.clone()), (text.find("(_, s) ->").unwrap(), rows)]);
+    }
+
+    #[test]
+    fn a_written_slot_reads_text_in_its_programs_scope() {
+        let text = "enum Dir = Fwd int | Bwd int;\nlet e = input 0 : (int, int) | map((a, b) -> (a, b inject Fwd));";
+        let p = lower::lower_tree(parse::pipe::parse(text));
+        let (shapes, _) = infer(&p, &|_| None, 1);
+        let slots = written_slots(&p, &shapes);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].at, text.find("(a, b) ->").unwrap());
+        let tagged = slots[0].shape_of("let (a, b) = input in let d = b inject Fwd in d").unwrap();
+        assert!(matches!(tagged, Shape::Sum(_)), "{tagged:?}");
     }
 
     #[test]

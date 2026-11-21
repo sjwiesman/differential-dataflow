@@ -152,8 +152,9 @@ enum Token {
     Let, Var, Set, Output, Type, Enum,
     Input, Import, Map, Join, Min, Distinct, Count, Collect, Arrange, Negate, Filter, LiftIter, FlatMap, Inspect,
     Ident(String), Int(i64), Str(String),
-    /// A slot written as a corgi lambda, `pat -> body`, kept as corgi source.
-    Lambda { pat: String, body: String },
+    /// A slot written as a corgi lambda, `pat -> body`, kept as corgi source. `at` is the byte
+    /// offset in the program text of the pattern's first character.
+    Lambda { pat: String, body: String, at: usize },
     LParen, RParen, LBrace, RBrace,
     Comma, Semi, Colon, ColonColon, Eq,
     Pipe, Plus, Minus, Star, LBracket, RBracket, Eof,
@@ -264,14 +265,16 @@ fn corgi_comments(text: &str) -> String {
 }
 
 fn tokenize(input: &str) -> Vec<Token> {
-    let mut tokens = lex(input);
+    let mut tokens = lex(input, 0, input.len());
     tokens.push(Token::Eof);
     tokens
 }
 
-fn lex(input: &str) -> Vec<Token> {
+/// The tokens of `input[from..to]`. Offsets a token records are offsets in `input`.
+fn lex(input: &str, from: usize, to: usize) -> Vec<Token> {
+    let input = &input[..to];
     let mut tokens = Vec::new();
-    let mut chars = Chars { src: input, at: 0, peeked: None };
+    let mut chars = Chars { src: input, at: from, peeked: None };
     while let Some(&ch) = chars.peek() {
         match ch {
             ' ' | '\t' | '\n' | '\r' => { chars.next(); },
@@ -282,9 +285,11 @@ fn lex(input: &str) -> Vec<Token> {
                 chars.next();
                 tokens.push(Token::LParen);
                 if let Some((start, arrow, close)) = lambda_in(input, chars.at) {
-                    tokens.extend(lex(&input[chars.at..start]));
-                    let (pat, body) = (corgi_comments(input[start..arrow].trim()), corgi_comments(input[arrow + 2..close].trim()));
-                    tokens.push(Token::Lambda { pat, body });
+                    tokens.extend(lex(input, chars.at, start));
+                    let written = &input[start..arrow];
+                    let at = start + (written.len() - written.trim_start().len());
+                    let (pat, body) = (corgi_comments(written.trim()), corgi_comments(input[arrow + 2..close].trim()));
+                    tokens.push(Token::Lambda { pat, body, at });
                     tokens.push(Token::RParen);
                     chars.at = close + 1;
                 }
@@ -360,7 +365,7 @@ struct Parser {
     /// The declared types, in dependency order.
     type_order: Vec<String>,
     /// The corgi scope lambdas are parsed in, built at the first lambda.
-    scope: Option<corgi::Scope>,
+    scope: Option<std::sync::Arc<corgi::Scope>>,
     /// Inputs written without a position (`input : shape`) take positions in the order they are
     /// written: this many so far. A program numbers all of its inputs or none of them.
     unnumbered_inputs: usize,
@@ -377,7 +382,7 @@ impl Parser {
 
     /// The corgi scope of this program's lambdas: the registered functions and the base words
     /// as words, the built-in `Option` and `Result`, and all declared enums.
-    fn lambda_scope(&mut self) -> &corgi::Scope {
+    fn lambda_scope(&mut self) -> &std::sync::Arc<corgi::Scope> {
         if self.scope.is_none() {
             let mut scope = crate::lambda::base_scope();
             for f in crate::lambda::registered() {
@@ -388,7 +393,7 @@ impl Parser {
                     declare_enum(&mut scope, name, variants, &self.types);
                 }
             }
-            self.scope = Some(scope);
+            self.scope = Some(std::sync::Arc::new(scope));
         }
         self.scope.as_ref().unwrap()
     }
@@ -674,7 +679,10 @@ impl Parser {
             Token::Ident(name) if name == "value" => {
                 self.next();
                 let val = self.slot();
-                Expr::Map(Box::new(lhs), Lambda::compose("(k, v)", &[(&val, "(k, v)".into())], |r| format!("(k, {})", r[0])))
+                let mut lambda = Lambda::compose("(k, v)", &[(&val, "(k, v)".into())], |r| format!("(k, {})", r[0]));
+                // It reads the written lambda's input whole, so it reads the same rows.
+                lambda.written = val.written.clone();
+                Expr::Map(Box::new(lhs), lambda)
             },
             Token::Join => { self.next(); self.expect(&Token::LParen); let r = self.parse_pipe_expr(); self.expect(&Token::Comma); let p = self.lambda(); self.expect(&Token::RParen); Expr::Join(Box::new(lhs), Box::new(r), p) },
             Token::Min => { self.next(); Expr::Reduce(Box::new(lhs), Reducer::Min) },
@@ -732,7 +740,10 @@ impl Parser {
             Token::Ident(name) if name == "delay" => {
                 self.next();
                 let time = self.slot();
-                Expr::JoinFunction(Box::new(lhs), Lambda::compose("(k, v)", &[(&time, "(k, v)".into())], |r| format!("((k, v), {}, 1) enlist", r[0])))
+                let mut lambda = Lambda::compose("(k, v)", &[(&time, "(k, v)".into())], |r| format!("((k, v), {}, 1) enlist", r[0]));
+                // It reads the written lambda's input whole, so it reads the same rows.
+                lambda.written = time.written.clone();
+                Expr::JoinFunction(Box::new(lhs), lambda)
             },
             Token::Inspect => { self.next(); self.expect(&Token::LParen); let l = self.parse_ident(); self.expect(&Token::RParen); Expr::Inspect(Box::new(lhs), l) },
             other => panic!("Expected pipe operator, got {:?}", other),
@@ -750,8 +761,10 @@ impl Parser {
     /// A corgi lambda, `pat -> body`: it runs `let pat = input in body`, in the program's scope.
     fn lambda(&mut self) -> Lambda {
         match self.next() {
-            Token::Lambda { pat, body } => {
-                let mut lambda = Lambda::new(format!("let {pat} = input in {body}"), self.lambda_scope());
+            Token::Lambda { pat, body, at } => {
+                let scope = std::sync::Arc::clone(self.lambda_scope());
+                let mut lambda = Lambda::new(format!("let {pat} = input in {body}"), &scope);
+                lambda.written = Some(crate::lambda::Written { at, scope });
                 if let Err(error) = &mut lambda.graph {
                     if let Some(name) = self.aliases.keys().find(|name| error.ends_with(&format!("unknown enum '{name}'"))) {
                         *error += &format!("; alias `{name}`: aliases are not yet available inside lambdas");
@@ -842,10 +855,10 @@ pub fn parse(input: &str) -> Vec<Stmt> { let tokens = tokenize(input); let mut p
 pub(crate) fn print_context(input: &str) -> (Vec<(String, Vec<(String, corgi::Shape)>)>, corgi::Scope, std::collections::BTreeSet<String>) {
     let mut p = Parser::new(tokenize(input));
     p.collect_types();
-    let scope = p.lambda_scope().clone();
+    let scope = corgi::Scope::clone(p.lambda_scope());
     let types = p.type_order.iter().filter_map(|name| p.types.get(name).map(|vs| (name.clone(), vs.clone()))).collect();
     let sources = p.tokens.iter().filter_map(|token| match token {
-        Token::Lambda { pat, body } => Some(format!("let {pat} = input in {body}")),
+        Token::Lambda { pat, body, .. } => Some(format!("let {pat} = input in {body}")),
         _ => None,
     }).collect();
     (types, scope, sources)
