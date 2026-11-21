@@ -1,0 +1,24 @@
+[package]
+name = "ddp-lsp"
+version = "0.1.0"
+license = "MIT"
+edition.workspace = true
+rust-version.workspace = true
+description = "A language server for ddir programs (.ddp)."
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ddp-lsp"
+path = "src/main.rs"
+
+[dependencies]
+interactive = { path = "..", default-features = false }
+# The same rev as interactive's, so both name one corgi.
+corgi = { git = "https://github.com/frankmcsherry/WIP", rev = "8a6053b772666f71b7dccf7fdd1536e002076877", features = ["serde"] }
+lsp-server = "0.7"
+lsp-types = "0.95"
+serde = "1"
+serde_json = "1"

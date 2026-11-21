@@ -353,6 +353,19 @@ DIFFTEST_SEED=0 DIFFTEST_CASES=1000 cargo test --release -p interactive --test d
 
 Its module documentation lists the oracles, and how to pick them and replay a failure.
 
+## Editor support
+
+`lsp/` is a language server for `.ddp` programs, `ddp-lsp`: diagnostics, hover with inferred
+shapes, go to definition, completion, and inlay hints with the shape of every collection and lambda
+variable. Install it with
+
+```
+cargo install --path interactive/lsp
+```
+
+and see [`lsp/README.md`](lsp/README.md) for editor setup. `editors/vim` and `editors/vscode`
+add highlighting and connect the server.
+
 ## Status
 
 This is a research project, primarily for personal learning at this point.

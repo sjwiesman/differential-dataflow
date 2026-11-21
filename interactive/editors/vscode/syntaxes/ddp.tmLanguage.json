@@ -1,0 +1,239 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "DDP",
+  "scopeName": "source.ddp",
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#string"
+    },
+    {
+      "include": "#placeholder"
+    },
+    {
+      "include": "#declaration"
+    },
+    {
+      "include": "#scope"
+    },
+    {
+      "include": "#pipe-op"
+    },
+    {
+      "include": "#call"
+    },
+    {
+      "include": "#keyword"
+    },
+    {
+      "include": "#word"
+    },
+    {
+      "include": "#shape"
+    },
+    {
+      "include": "#path"
+    },
+    {
+      "include": "#number"
+    },
+    {
+      "include": "#operator"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.line.double-dash.ddp",
+          "match": "--.*$"
+        },
+        {
+          "name": "comment.line.number-sign.ddp",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "string": {
+      "name": "string.quoted.double.ddp",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.ddp",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "placeholder": {
+      "name": "constant.other.placeholder.ddp",
+      "match": "@[A-Z][A-Z0-9_]*@"
+    },
+    "declaration": {
+      "patterns": [
+        {
+          "match": "\\b(let|set|var)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.ddp"
+            },
+            "2": {
+              "name": "variable.other.definition.ddp"
+            }
+          }
+        },
+        {
+          "match": "\\b(type|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.ddp"
+            },
+            "2": {
+              "name": "entity.name.type.ddp"
+            }
+          }
+        }
+      ]
+    },
+    "scope": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\s*:\\s*\\{)",
+      "captures": {
+        "1": {
+          "name": "entity.name.namespace.ddp"
+        }
+      }
+    },
+    "pipe-op": {
+      "match": "(\\|)\\s*\\b(map|value|join|half_join|min|distinct|count|sum|collect|reduce|filter|flatmap|negate|arrange|inspect|lift_iter|lift|join_function|delay)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.operator.pipe.ddp"
+        },
+        "2": {
+          "name": "entity.name.function.ddp"
+        }
+      }
+    },
+    "call": {
+      "match": "\\b(call)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "keyword.control.ddp"
+        },
+        "2": {
+          "name": "support.function.ddp"
+        }
+      }
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "name": "keyword.other.ddp",
+          "match": "\\b(let|set|var|output|type|enum|in)\\b"
+        },
+        {
+          "name": "keyword.other.source.ddp",
+          "match": "\\b(input|import)\\b"
+        },
+        {
+          "name": "storage.modifier.ddp",
+          "match": "\\b(limit|strict)\\b"
+        }
+      ]
+    },
+    "word": {
+      "patterns": [
+        {
+          "name": "keyword.operator.word.ddp",
+          "match": "\\b(add|sub|mul|div|rem|neg|eq|ne|lt|le|gt|ge|and|or|xor|all|any|select|max|min|to_float|parse_int|hash|add_b64|sub_b64|mul_b64|shl_b64|shr_b64|rotl_b64|rotr_b64)\\b"
+        },
+        {
+          "name": "support.function.builtin.ddp",
+          "match": "\\b(len|head|range|zip|append|enlist|cap_list|cap_sum|chunk|clone|cut|find|flatten|fold|scan|foldscan|fold_add|fold_all|fold_any|fold_max|fold_min|fold_mul|scan_add|scan_all|scan_any|scan_max|scan_min|scan_mul|gather|get|iota|ref|sort|sort_by|sort_limit|dedup|group|hash_group|slices|split|transpose|unit|unweave|unwrap|adjacent|branch|inject|match|map_variant|try_get|try_gather|try_zip|try_chunk)\\b"
+        },
+        {
+          "name": "support.function.ddp",
+          "match": "\\b(fabs|fsqrt|fexp|fln|ffloor|fceil|fround|fsin|fcos|ftan|fpow|fpowi|fint|fmin|fmax|feq|fne|flt|fle|fgt|fge|bit_length)\\b"
+        }
+      ]
+    },
+    "shape": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.ddp",
+          "match": "\\b(int|float|u8|u16|u32|u64|i8|i16|i32|i64|f32|f64)\\b"
+        },
+        {
+          "name": "support.type.ddp",
+          "match": "\\b(List|Option|Result)\\b"
+        },
+        {
+          "name": "constant.language.ddp",
+          "match": "\\b(None|Some|Ok|Err)\\b"
+        },
+        {
+          "name": "entity.name.type.ddp",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "path": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=::)",
+          "captures": {
+            "1": {
+              "name": "entity.name.namespace.ddp"
+            }
+          }
+        },
+        {
+          "name": "punctuation.separator.namespace.ddp",
+          "match": "::"
+        }
+      ]
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "variable.other.member.ddp",
+          "match": "\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.ddp",
+          "match": "\\b[0-9]+(\\.[0-9]+([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.ddp",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "operator": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.ddp",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.pipe.ddp",
+          "match": "\\|"
+        },
+        {
+          "name": "keyword.operator.ddp",
+          "match": "[+*=-]"
+        },
+        {
+          "name": "variable.language.wildcard.ddp",
+          "match": "\\b_\\b"
+        },
+        {
+          "name": "punctuation.terminator.ddp",
+          "match": ";"
+        }
+      ]
+    }
+  }
+}

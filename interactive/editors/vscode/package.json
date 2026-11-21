@@ -1,0 +1,62 @@
+{
+  "name": "ddp",
+  "displayName": "DDP",
+  "description": "Highlighting and the ddp-lsp language server for ddir programs (.ddp).",
+  "version": "0.1.0",
+  "publisher": "timelydataflow",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TimelyDataflow/differential-dataflow"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "ddp",
+        "aliases": [
+          "DDP",
+          "ddp"
+        ],
+        "extensions": [
+          ".ddp"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ddp",
+        "scopeName": "source.ddp",
+        "path": "./syntaxes/ddp.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "DDP",
+      "properties": {
+        "ddp.server.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path to the `ddp-lsp` binary. When empty, `~/.cargo/bin/ddp-lsp` if it exists, else `ddp-lsp` on `PATH`."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "ddp.restartServer",
+        "title": "DDP: Restart language server"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}
