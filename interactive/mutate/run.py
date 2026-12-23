@@ -9,7 +9,7 @@ import re
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 HIT = re.compile(rb"\[(ddirmut_[0-9a-f]{16})_(?:in|out)\] keys=")
@@ -17,25 +17,26 @@ HIT = re.compile(rb"\[(ddirmut_[0-9a-f]{16})_(?:in|out)\] keys=")
 
 def execute(argv, program, timeout, probe=False):
     """Keep test output out of the report, including data printed by inspect."""
-    with subprocess.Popen(
-        argv, env=dict(os.environ, DDIR_PROGRAM=str(program)),
-        start_new_session=True, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE if probe else subprocess.DEVNULL,
-    ) as proc:
-        try:
-            _, stderr = proc.communicate(timeout=timeout)
-        except BaseException as exc:
-            # A nonconverging dataflow may live in the test's server child.
+    # A file, unlike a pipe, does not wait on children that outlive the test.
+    with TemporaryFile() as log:
+        with subprocess.Popen(
+            argv, env=dict(os.environ, DDIR_PROGRAM=str(program)),
+            start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=log if probe else subprocess.DEVNULL,
+        ) as proc:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-            if isinstance(exc, subprocess.TimeoutExpired):
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
                 return "timeout", set()
-            raise
-    status = {0: "pass", 1: "killed"}.get(proc.returncode, "error")
-    return status, {hit.decode() for hit in HIT.findall(stderr or b"")}
+            finally:
+                # The test may leave a server behind, or a nonconverging dataflow.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass  # Nothing left. macOS reports EPERM for unreaped children.
+        log.seek(0)
+        hits = {hit.decode() for hit in HIT.findall(log.read())}
+    return {0: "pass", 1: "killed"}.get(proc.returncode, "error"), hits
 
 
 def campaign(args, directory):
@@ -119,15 +120,16 @@ def main():
     parser.add_argument("tests", type=Path)
     parser.add_argument("--tool", default="target/debug/ddir-mutate")
     parser.add_argument("--timeout", type=float, default=30, help="seconds per test")
-    parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--coverage", action="store_true", help="prioritize tests with inspect hits")
+    parser.add_argument("--jobs", type=int, default=1, help="mutants to run at once")
+    parser.add_argument("--coverage", action="store_true", help="try tests that reach the edit first (they must forward server stderr)")
     parser.add_argument("--history", type=Path, help="JSON cache of prior killing tests")
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--binding")
     select.add_argument("--function")
     select.add_argument("--changed-since")
-    parser.add_argument("--scope", choices=["binding", "scc", "neighbors"])
-    parser.add_argument("--operators")
+    parser.add_argument("--scope", choices=["binding", "scc", "neighbors"],
+                        help="also mutate the feedback cycle (scc) or direct inputs and consumers")
+    parser.add_argument("--operators", help="comma-separated families, listed by ddir-mutate --help")
     args = parser.parse_args()
     if args.timeout <= 0 or args.jobs <= 0:
         parser.error("timeout and jobs must be positive")

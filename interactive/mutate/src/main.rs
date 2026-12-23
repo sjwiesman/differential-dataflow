@@ -352,6 +352,37 @@ mod tests {
     }
 
     #[test]
+    fn function_and_loop_can_share_paths() {
+        let text = r#"func r { input x : (int, int); output y = x | distinct; }
+            let x = input 0 : (int, int);
+            let r = loop { let y = x + last | distinct; set last = y; };
+            let q = call r { x = x };
+            output "a" = r::y;
+            output "b" = q::y;"#;
+        let b = located::bindings(text);
+        let find = |name: &str, in_function| {
+            b.iter()
+                .position(|b| b.path.join("::") == name && b.in_function == in_function)
+                .unwrap()
+        };
+        let select = |name: &str, scope| {
+            scope::select(text, "", &b, &Selector::Binding(name.into()), scope).unwrap()
+        };
+        let (inner, looped) = (find("r::y", true), find("r::y", false));
+        assert_eq!(select("r::y", "binding"), [inner, looped].into());
+        // References resolve to the loop from outside, and never into the function.
+        assert_eq!(
+            select("output::a", "neighbors"),
+            [looped, find("output::a", false)].into()
+        );
+        let sites = catalog(text);
+        let unique = |f: fn(&Site) -> &String| sites.iter().map(f).collect::<BTreeSet<_>>().len();
+        assert_eq!(unique(|s| &s.id), sites.len());
+        assert_eq!(unique(|s| &s.probe), 2);
+        plan(&sites::instrument(text, &b)).unwrap();
+    }
+
+    #[test]
     fn feedback_component_excludes_its_inputs_and_consumers() {
         let text = r#"let x = input 0 : (int, int);
             let r = loop {

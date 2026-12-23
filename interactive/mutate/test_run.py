@@ -1,9 +1,11 @@
 """Exercise the runner's process and reporting contracts with the real CLI."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -49,6 +51,40 @@ class Campaign(unittest.TestCase):
             test = 'import os\nif " ge)" in open(os.environ["DDIR_PROGRAM"]).read(): ' + action
             code, rows = self.run_cases({"test": test}, "--timeout", "1")
             self.assertEqual((code, rows[0]["status"]), (2, expected))
+
+    def test_background_children_are_killed_when_the_test_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pids = Path(directory) / "pids"
+            # The child inherits stderr, which must not stall coverage.
+            test = (
+                "import subprocess\np = subprocess.Popen(['sleep', '60'])\n"
+                f"print(p.pid, file=open({str(pids)!r}, 'a'))"
+            )
+            code, rows = self.run_cases({"leaky": test}, "--coverage", "--timeout", "5")
+            self.assertEqual((code, rows[0]["status"]), (1, "survived"))
+            started = [int(pid) for pid in pids.read_text().split()]
+        self.assertEqual(len(started), 3)
+        deadline = time.monotonic() + 5
+        while started and time.monotonic() < deadline:
+            started = [pid for pid in started if self.alive(pid)]
+            time.sleep(0.05)
+        self.assertEqual(started, [])
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_example_adapter_reports_exceptions_as_harness_errors(self):
+        result = subprocess.run(
+            [sys.executable, str(HERE / "example" / "check.py"), "boundary"],
+            env=dict(os.environ, DDIR_PROGRAM=str(EXAMPLE), DDIR_SERVER="/nonexistent"),
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

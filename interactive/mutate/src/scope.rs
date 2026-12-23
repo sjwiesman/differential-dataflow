@@ -1,5 +1,5 @@
 //! Select bindings before doing any per-mutant planning.
-use interactive::parse::pipe::located::Binding;
+use interactive::parse::pipe::located::{self, Binding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
@@ -14,6 +14,11 @@ pub enum Selector {
     Changed(String),
 }
 
+/// A function and a loop can share a name, so a path alone is ambiguous.
+fn key(b: &Binding) -> (bool, String) {
+    (b.in_function, b.path.join("::"))
+}
+
 pub fn select(
     source: &str,
     file: &str,
@@ -24,22 +29,29 @@ pub fn select(
     let names: BTreeMap<_, _> = bindings
         .iter()
         .enumerate()
-        .map(|(i, b)| (b.path.join("::"), i))
+        .map(|(i, b)| (key(b), i))
         .collect();
     if names.len() != bindings.len() {
         return Err("ambiguous binding names in source".into());
     }
     let seeds = match selector {
         Selector::All => (0..bindings.len()).collect(),
-        Selector::Binding(name) => [*names
-            .get(name)
-            .ok_or_else(|| format!("unknown binding {name}"))?]
-        .into(),
+        Selector::Binding(name) => {
+            let hits: Set = names
+                .iter()
+                .filter(|((_, k), _)| k == name)
+                .map(|(_, i)| *i)
+                .collect();
+            if hits.is_empty() {
+                return Err(format!("unknown binding {name}"));
+            }
+            hits
+        }
         Selector::Function(name) => {
             let prefix = format!("{name}::");
             let hits: Set = names
                 .iter()
-                .filter(|(k, _)| k.starts_with(&prefix))
+                .filter(|((_, k), _)| k.starts_with(&prefix))
                 .map(|(_, i)| *i)
                 .collect();
             if hits.is_empty() {
@@ -77,9 +89,9 @@ pub fn select(
                 // A qualified reference can name an output of a call.
                 let call = path
                     .rsplit_once("::")
-                    .and_then(|(p, _)| names.get(p))
+                    .and_then(|(p, _)| names.get(&(b.in_function, p.to_string())))
                     .filter(|&&j| bindings[j].call.is_some());
-                if let Some(&j) = names.get(&path).or(call) {
+                if let Some(&j) = names.get(&(b.in_function, path)).or(call) {
                     link(j);
                     break;
                 }
@@ -135,7 +147,9 @@ fn changed(source: &str, file: &str, bindings: &[Binding], rev: &str) -> Result<
         "--end-of-options",
         &format!("{rev}^{{commit}}"),
     ])?;
-    if git(&["ls-files", "--", file])?.is_empty() {
+    let tracked = git(&["ls-files", "-z", "--full-name", "--", file])?;
+    let path = tracked.split('\0').next().unwrap_or_default();
+    if path.is_empty() {
         return Ok((0..bindings.len()).collect());
     }
     let diff = git(&[
@@ -148,43 +162,82 @@ fn changed(source: &str, file: &str, bindings: &[Binding], rev: &str) -> Result<
         "--",
         file,
     ])?;
-    hunks(source, bindings, &diff)
+    // Content lines have a prefix, so this only matches the diff's own header.
+    let old = if diff.is_empty() || diff.contains("\nnew file mode ") {
+        String::new()
+    } else {
+        git(&[
+            "show",
+            "--no-textconv",
+            &format!("{}:{path}", commit.trim()),
+        ])?
+    };
+    hunks(source, bindings, &old, &diff)
 }
 
-fn hunks(source: &str, bindings: &[Binding], diff: &str) -> Result<Set, String> {
-    let starts: Vec<_> = std::iter::once(0)
-        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let mut selected = Set::new();
-    for line in diff.lines().filter(|l| l.starts_with("@@ ")) {
-        let error = || format!("unexpected git hunk: {line}");
-        let range = line
-            .split_whitespace()
-            .nth(2)
-            .and_then(|s| s.strip_prefix('+'))
-            .ok_or_else(error)?;
-        let (first, count) = range.split_once(',').unwrap_or((range, "1"));
-        let first: usize = first.parse().map_err(|_| error())?;
-        let count: usize = count.parse().map_err(|_| error())?;
-        // A deletion or a change outside a binding (e.g. type declarations)
-        // can affect arbitrary uses. Widen rather than silently miss them.
-        if count == 0 {
-            return Ok((0..bindings.len()).collect());
-        }
-        for n in first - 1..first - 1 + count {
-            let begin = starts[n];
-            let end = starts.get(n + 1).copied().unwrap_or(source.len());
+/// Bindings overlapping `count` lines from one-based line `first`, and whether
+/// any of those lines holds code outside every binding.
+fn touched(source: &str, bindings: &[Binding], first: usize, count: usize) -> (Set, bool) {
+    let mut hits = Set::new();
+    let mut outside = false;
+    let mut begin = 0;
+    for (n, line) in source.split_inclusive('\n').enumerate() {
+        let end = begin + line.len();
+        if n + 1 >= first && n + 1 < first + count {
             let mut matched = false;
             for (i, b) in bindings.iter().enumerate() {
                 if b.span.start < end && b.span.end > begin {
-                    selected.insert(i);
+                    hits.insert(i);
                     matched = true;
                 }
             }
-            let text = source[begin..end].trim();
-            if !matched && !text.is_empty() && !text.starts_with("--") {
-                return Ok((0..bindings.len()).collect());
-            }
+            let text = line.trim();
+            outside |= !matched && !text.is_empty() && !text.starts_with("--");
+        }
+        begin = end;
+    }
+    (hits, outside)
+}
+
+fn hunks(source: &str, bindings: &[Binding], old: &str, diff: &str) -> Result<Set, String> {
+    let headers: Vec<_> = diff.lines().filter(|l| l.starts_with("@@ ")).collect();
+    if headers.is_empty() {
+        return Ok(Set::new());
+    }
+    let all = || Ok((0..bindings.len()).collect());
+    // The old revision need not parse with today's grammar.
+    let Ok(old_bindings) = std::panic::catch_unwind(|| located::bindings(old)) else {
+        return all();
+    };
+    let names: BTreeMap<_, _> = bindings
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (key(b), i))
+        .collect();
+    let mut selected = Set::new();
+    for line in headers {
+        let error = || format!("unexpected git hunk: {line}");
+        let range = |field, sign| {
+            let text = line.split_whitespace().nth(field)?.strip_prefix(sign)?;
+            let (first, count) = text.split_once(',').unwrap_or((text, "1"));
+            Some((first.parse().ok()?, count.parse().ok()?))
+        };
+        let (old_first, old_count) = range(1, '-').ok_or_else(error)?;
+        let (first, count) = range(2, '+').ok_or_else(error)?;
+        let (hits, outside) = touched(source, bindings, first, count);
+        let (old_hits, old_outside) = touched(old, &old_bindings, old_first, old_count);
+        // A deletion or a change outside a binding (e.g. type declarations)
+        // can affect arbitrary uses. Widen rather than silently miss them.
+        if count == 0 || outside || old_outside {
+            return all();
+        }
+        selected.extend(hits);
+        for i in old_hits {
+            match names.get(&key(&old_bindings[i])) {
+                Some(&j) => selected.insert(j),
+                // The binding was removed, renamed or commented out.
+                None => return all(),
+            };
         }
     }
     Ok(selected)
@@ -200,11 +253,44 @@ mod tests {
         let text =
             "type A = int;\nlet x = input 0 : (A, int);\nlet y = x\n | distinct;\noutput z = y;\n";
         let b = bindings(text);
-        let pick = |s| hunks(text, &b, s).unwrap();
+        let pick = |s| hunks(text, &b, text, s).unwrap();
         assert_eq!(pick("@@ -4 +4 @@"), [1].into());
         assert_eq!(pick("@@ -3 +3,2 @@\n@@ -5 +5 @@"), [1, 2].into());
         assert_eq!(pick("@@ -1 +1 @@"), [0, 1, 2].into());
         assert_eq!(pick("@@ -2 +1,0 @@"), [0, 1, 2].into());
         assert!(pick("").is_empty());
+    }
+
+    #[test]
+    fn diff_checks_what_the_old_side_removed() {
+        let old = "type A = int;\nlet x = input 0 : (int, int);\nlet y = x\n | distinct;\noutput z = y;\n-- note\n";
+        let pick = |new: &str, diff| hunks(new, &bindings(new), old, diff).unwrap();
+        // Commented out, including when an equal number of lines remains.
+        let commented = old.replace("output z", "-- output z");
+        assert_eq!(pick(&commented, "@@ -5 +5 @@"), [0, 1].into());
+        // A declaration removed next to an edited binding.
+        let untyped = old.replace("type A = int;\nlet x = input 0", "let x = input 1");
+        assert_eq!(pick(&untyped, "@@ -1,2 +1 @@"), [0, 1, 2].into());
+        // A binding removed next to an edited binding.
+        let unbound = old.replace("let y = x\n | distinct;\noutput z = y;", "output z = x;");
+        assert_eq!(pick(&unbound, "@@ -3,3 +3 @@"), [0, 1].into());
+        // Shrinking a binding or editing a comment stays narrow.
+        let shorter = old.replace("x\n | distinct;", "x;");
+        assert_eq!(pick(&shorter, "@@ -3,2 +3 @@"), [1].into());
+        let noted = old.replace("-- note", "-- other");
+        assert!(pick(&noted, "@@ -6 +6 @@").is_empty());
+        // An unparseable old revision widens. A new file has no old side.
+        assert_eq!(
+            hunks(old, &bindings(old), "let = ;\n", "@@ -1 +2 @@")
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            hunks(old, &bindings(old), "", "@@ -0,0 +1,6 @@")
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }

@@ -52,13 +52,21 @@ fn probe(binding: &str) -> String {
     format!("ddirmut_{}", fingerprint(binding))
 }
 
+/// Hashed name of a binding. Unlike the displayed path, it separates a
+/// function from a loop of the same name.
+fn identity(binding: &Binding) -> String {
+    let kind = if binding.in_function { "func " } else { "" };
+    format!("{kind}{}", binding.path.join("::"))
+}
+
 pub fn enumerate(source: &str, binding: &Binding) -> Vec<Site> {
     let name = binding.path.join("::");
+    let identity = identity(binding);
     let mut sites = Vec::new();
     let mut counts = BTreeMap::new();
     let mut edit = |family, span: Range<usize>, after| {
         let before = &source[span.clone()];
-        let key = format!("{name}/{family}/{before}/{after}");
+        let key = format!("{identity}/{family}/{before}/{after}");
         let count = counts.entry(key.clone()).or_insert(0);
         *count += 1;
         let prefix = &source[..span.start];
@@ -71,7 +79,7 @@ pub fn enumerate(source: &str, binding: &Binding) -> Vec<Site> {
             span,
             before: before.to_string(),
             after,
-            probe: probe(&name),
+            probe: probe(&identity),
         });
     };
     for operator in &binding.operators {
@@ -187,8 +195,7 @@ fn scalar(
 pub fn instrument(source: &str, bindings: &[Binding]) -> String {
     let mut insertions = BTreeMap::new();
     for binding in bindings {
-        let name = binding.path.join("::");
-        let label = probe(&name);
+        let label = probe(&identity(binding));
         if binding.call.is_none() {
             insertions.insert(binding.span.end - 1, format!(" | inspect({label}_out) "));
         }
