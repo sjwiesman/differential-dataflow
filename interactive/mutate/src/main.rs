@@ -403,16 +403,35 @@ mod tests {
         all_sites(&single(text))
     }
 
+    /// The edits in some families, as `before -> after`.
+    fn edits(text: &str, families: &[&str]) -> Vec<String> {
+        catalog(text)
+            .iter()
+            .filter(|s| families.contains(&s.family))
+            .map(|s| format!("{} -> {}", s.before, s.after))
+            .collect()
+    }
+
     fn apply(site: &Site, text: &str) -> String {
         site.apply(&single(text))
+    }
+
+    /// Without the families added later, which have their own tests.
+    fn original(text: &str) -> Vec<Site> {
+        let mut sites = catalog(text);
+        sites.retain(|s| {
+            !matches!(s.family, "join" | "literal" | "projection")
+                && !(s.family == "contribution" && !s.before.starts_with(['+', '-']))
+        });
+        sites
     }
 
     const EXAMPLE: &str = include_str!("../example/keep.ddp");
 
     #[test]
     fn stable_locations_and_single_edits() {
-        let sites = catalog(EXAMPLE);
-        let shifted = catalog(&format!("-- π\n{EXAMPLE}"));
+        let sites = original(EXAMPLE);
+        let shifted = original(&format!("-- π\n{EXAMPLE}"));
         assert_eq!(sites.len(), 3);
         for (site, other) in sites.iter().zip(&shifted) {
             assert_eq!(site.id, other.id);
@@ -431,7 +450,7 @@ mod tests {
         output "gt" = gt | map((gt, x) -> (") gt", (x, gt) add -- (x,y) eq
               # (a,b) all
         )) | filter((_, y) -> ((y, 1) gt, (y, 2) lt) any);"#;
-        let edits = catalog(text);
+        let edits = original(text);
         assert_eq!(
             edits.iter().map(|s| s.after.as_str()).collect::<Vec<_>>(),
             ["sub", "", "ge", "le", "all"]
@@ -444,7 +463,7 @@ mod tests {
         let text = r#"let rows = input 0 : (int, int);
             output "a" = rows | lift | half_join(rows, 0);
             output "b" = rows | lift | half_join(rows, 1, (k, ((x, _), t)) -> (k, (x, t)));"#;
-        let sites = catalog(text);
+        let sites = original(text);
         assert_eq!(sites.len(), 2);
         assert_eq!(apply(&sites[0], text), text.replace("rows, 0", "rows, 1"));
         assert_eq!(apply(&sites[1], text), text.replace("rows, 1", "rows, 0"));
@@ -458,7 +477,7 @@ mod tests {
         let text = r#"let x = input 0 : (int, int);
             let y = x(k, v) * !x(k, _) |- (k, (v, 1) sub);
             output "r" = x - (y | negate) | sum;"#;
-        let sites = catalog(text);
+        let sites = original(text);
         assert_eq!(
             sites.iter().map(|s| s.after.as_str()).collect::<Vec<_>>(),
             ["?", "add", "+", "", "", "count"]
@@ -525,7 +544,7 @@ mod tests {
             select("output::a", "neighbors"),
             [looped, find("output::a", false)].into()
         );
-        let sites = catalog(text);
+        let sites = original(text);
         let unique = |f: fn(&Site) -> &String| sites.iter().map(f).collect::<BTreeSet<_>>().len();
         assert_eq!(unique(|s| &s.id), sites.len());
         assert_eq!(unique(|s| &s.probe), 2);
@@ -564,7 +583,7 @@ mod tests {
             let unused = x | distinct;
             output "kept" = x + x + x;"#;
         let program = single(text);
-        let sites = catalog(text);
+        let sites = original(text);
         let verdicts = check(&program, &sites, 1);
         assert_eq!(verdicts, check(&program, &sites, 4));
         assert_eq!(verdicts[0].0, "unchanged");
@@ -573,6 +592,107 @@ mod tests {
         let base = plan(text).unwrap();
         assert!(interface(&base, &plan(&text.replace("kept", "other")).unwrap()).is_err());
         assert!(plan("let x = ;").is_err());
+    }
+
+    const ORDERED: &str = include_str!("../example/ordered.ddp");
+
+    #[test]
+    fn join_terms_and_relations() {
+        assert_eq!(
+            edits(ORDERED, &["join", "comparison"]),
+            [
+                "undo(k, p) * -> ",
+                "* refusal(k, f) -> ",
+                "* @lt(f, p) -> ",
+                "lt -> le",
+                "f, p -> p, f"
+            ]
+        );
+        let program = single(ORDERED);
+        let sites = all_sites(&program);
+        let status = |before: &str| {
+            let i = sites.iter().position(|s| s.before == before).unwrap();
+            check(&program, &sites, 2)[i].0
+        };
+        assert_eq!(status("* @lt(f, p)"), "ready");
+        assert_eq!(status("* refusal(k, f)"), "invalid");
+        // A test cannot come first, so the atom before one stays.
+        let text = r#"let a = input 0 : (int, (int, int));
+            let b = input 1 : (int, int);
+            output "x" = a(k, (v, -2)) * !b(k, _) * @sub(v, 7, d) * !@eq(d, v) |- (k, (v, d));"#;
+        assert_eq!(
+            edits(
+                text,
+                &["join", "comparison", "arithmetic", "membership", "literal"]
+            ),
+            [
+                "-2 -> -1",
+                "* !b(k, _) -> ",
+                "! -> ?",
+                "* @sub(v, 7, d) -> ",
+                "sub -> add",
+                "v, 7 -> 7, v",
+                "7 -> 8",
+                "* !@eq(d, v) -> ",
+                "eq -> ne"
+            ]
+        );
+        for site in catalog(text) {
+            if site.before != "* @sub(v, 7, d)" {
+                plan(&apply(&site, text)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn first_operands_of_unions() {
+        let text = r#"let x = input 0 : (int, int);
+            let y = input 1 : (int, int);
+            output "a" = x | distinct + y + x;
+            output "b" = x - (y + x) | distinct;"#;
+        let firsts: Vec<_> = catalog(text)
+            .into_iter()
+            .filter(|s| s.family == "contribution" && !s.before.starts_with(['+', '-']))
+            .collect();
+        let applied: Vec<_> = firsts.iter().map(|s| apply(s, text)).collect();
+        assert_eq!(
+            applied,
+            [
+                text.replace("x | distinct + y + x", " y + x"),
+                text.replace("x - (y + x)", "(y + x) | negate"),
+                text.replace("(y + x)", "( x)"),
+            ]
+        );
+        for edited in applied {
+            plan(&edited).unwrap();
+        }
+    }
+
+    #[test]
+    fn literals_limits_and_projections() {
+        let text = r#"let x = input 0 : (int, (int, int));
+            enum Kind = Low int | High int;
+            output "a" = x | map((k, (a, b)) -> (k, ((a, 1) add, 2.5, (a, b).0, -1)));
+            output "b" = x | reduce(limit 3, (k, vals) -> vals sort_limit 2);
+            output "c" = x | reduce(limit 1, (k, vals) -> vals);
+            output "d" = x | map((k, (a, b)) -> (k, (a, (b, 0) gt) branch 2 match (0 (p -> p), 1 (q -> q))));
+            output "e" = x | join(x, (k, ((a, b), (c, d))) -> let s = (a, d) in (k, (b, (s, c))));
+            output "f" = x | join(x, (k, (l, r)) -> (l, r));
+            output "g" = x | join(x, (k, (l, r)) -> (k, l) );"#;
+        assert_eq!(
+            edits(text, &["literal", "reduction"]),
+            ["1 -> 2", "-1 -> 0", "3 -> 4", "3 -> 2", "2 -> 3", "1 -> 2", "0 -> 1"]
+        );
+        assert_eq!(
+            edits(text, &["projection"]),
+            [
+                "k, (b, (s, c)) -> (b, (s, c)), k",
+                "b, (s, c) -> (s, c), b",
+                "s, c -> c, s",
+                "l, r -> r, l",
+                "k, l -> l, k"
+            ]
+        );
     }
 
     #[test]

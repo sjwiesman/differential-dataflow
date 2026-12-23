@@ -17,6 +17,9 @@ pub const FAMILIES: &[&str] = &[
     "membership",
     "time",
     "reduction",
+    "join",
+    "literal",
+    "projection",
 ];
 
 #[derive(Debug, Serialize)]
@@ -91,7 +94,12 @@ pub fn enumerate(program: &Program, binding: &Binding) -> Result<Vec<Site>, Stri
     };
     for operator in &binding.operators {
         match operator {
-            Operator::Stage { span, word, strict } => match &source[word.clone()] {
+            Operator::Stage {
+                span,
+                word,
+                strict,
+                limit,
+            } => match &source[word.clone()] {
                 "filter" => edit("filter", span.clone(), ""),
                 "distinct" => edit("distinct", span.clone(), ""),
                 "delay" => edit("time", span.clone(), ""),
@@ -123,6 +131,15 @@ pub fn enumerate(program: &Program, binding: &Binding) -> Result<Vec<Site>, Stri
                         );
                     }
                 }
+                "reduce" => {
+                    if let Some(bound) = limit {
+                        let n: usize = source[bound.clone()].parse().unwrap();
+                        edit("reduction", bound.clone(), &(n + 1).to_string());
+                        if n > 1 {
+                            edit("reduction", bound.clone(), &(n - 1).to_string());
+                        }
+                    }
+                }
                 _ => (),
             },
             Operator::Membership(span) => edit(
@@ -135,10 +152,92 @@ pub fn enumerate(program: &Program, binding: &Binding) -> Result<Vec<Site>, Stri
                 },
             ),
             Operator::Scalar(span) => scalar(source, span.clone(), &mut edit),
+            Operator::First { span, word, right } => {
+                if &source[word.clone()] == "+" {
+                    edit("contribution", span.start..word.end, "");
+                } else {
+                    // There is no unary minus.
+                    let right = format!("{} | negate", &source[right.clone()]);
+                    edit("contribution", span.clone(), &right);
+                }
+            }
+            Operator::Term(span) => edit("join", span.clone(), ""),
+            Operator::Relation { word, args } => {
+                let (family, after) = match &source[word.clone()] {
+                    "lt" => ("comparison", "le"),
+                    "le" => ("comparison", "lt"),
+                    "gt" => ("comparison", "ge"),
+                    "ge" => ("comparison", "gt"),
+                    "eq" => ("comparison", "ne"),
+                    "ne" => ("comparison", "eq"),
+                    "add" => ("arithmetic", "sub"),
+                    _ => ("arithmetic", "add"),
+                };
+                edit(family, word.clone(), after);
+                // Swapping the operands of the others changes nothing.
+                if matches!(&source[word.clone()], "lt" | "le" | "gt" | "ge" | "sub") {
+                    if let Some([a, b, ..]) = fields(source, args.clone()).as_deref() {
+                        swap(source, "join", a, b, &mut edit);
+                    }
+                }
+            }
+            Operator::Literal(span) => increment(source, span.clone(), &mut edit),
+            Operator::Projection(span) => {
+                if let Some(tuple) = result(source, span.clone()) {
+                    swap_fields(source, tuple, &mut edit);
+                }
+            }
         }
     }
     sites.sort_by_key(|s| s.edit[0].0.start);
     Ok(sites)
+}
+
+fn increment(
+    source: &str,
+    span: Range<usize>,
+    edit: &mut impl FnMut(&'static str, Range<usize>, &str),
+) {
+    if let Some(n) = source[span.clone()]
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_add(1))
+    {
+        edit("literal", span, &n.to_string());
+    }
+}
+
+/// Swap neighbors, keeping what separates them.
+fn swap(
+    source: &str,
+    family: &'static str,
+    a: &Range<usize>,
+    b: &Range<usize>,
+    edit: &mut impl FnMut(&'static str, Range<usize>, &str),
+) {
+    let (left, right) = (&source[a.clone()], &source[b.clone()]);
+    // A comment moved to the end of a field would hide what follows it.
+    let comment = |s: &str| s.contains("--") || s.contains('#');
+    if left != right && !comment(left) && !comment(right) {
+        let after = format!("{right}{}{left}", &source[a.end..b.start]);
+        edit(family, a.start..b.end, &after);
+    }
+}
+
+fn swap_fields(
+    source: &str,
+    tuple: Range<usize>,
+    edit: &mut impl FnMut(&'static str, Range<usize>, &str),
+) {
+    let fields = fields(source, tuple).unwrap_or_default();
+    for pair in fields.windows(2) {
+        swap(source, "projection", &pair[0], &pair[1], edit);
+    }
+    for field in fields {
+        if source[field.clone()].starts_with('(') {
+            swap_fields(source, field, edit);
+        }
+    }
 }
 
 /// The position after a comment or string at `at`, if one starts there.
@@ -152,6 +251,91 @@ fn skip(bytes: &[u8], at: usize, end: usize) -> Option<usize> {
     }
 }
 
+/// The fields of a tuple whose parentheses are exactly `span`.
+fn fields(source: &str, span: Range<usize>) -> Option<Vec<Range<usize>>> {
+    let bytes = source.as_bytes();
+    let mut fields = Vec::new();
+    let mut field = |r: Range<usize>| {
+        let text = &source[r.clone()];
+        let start = r.start + text.len() - text.trim_start().len();
+        if !text.trim().is_empty() {
+            fields.push(start..start + text.trim().len());
+        }
+    };
+    let (mut depth, mut start, mut at) = (0, span.start + 1, span.start);
+    while at < span.end {
+        if let Some(next) = skip(bytes, at, span.end) {
+            at = next;
+            continue;
+        }
+        match bytes[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    field(start..at);
+                    return (at + 1 == span.end).then_some(fields);
+                }
+            }
+            b',' if depth == 1 => {
+                field(start..at);
+                start = at + 1;
+            }
+            // The parameters of a lambda, not a tuple.
+            b'>' if depth == 1 && bytes[at - 1] == b'-' => return None,
+            _ => (),
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The tuple an expression returns, if it ends in one: `(a, b)` or `let .. in (a, b)`.
+fn result(source: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let bytes = source.as_bytes();
+    let (mut depth, mut at) = (0, span.start);
+    let (mut open, mut before) = (span.start, "in");
+    let mut tuple = None;
+    while at < span.end {
+        if let Some(next) = skip(bytes, at, span.end) {
+            at = next;
+            continue;
+        }
+        let start = at;
+        let c = bytes[at];
+        at += 1;
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            while at < span.end && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+        }
+        match c {
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    open = start;
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    tuple = (c == b')' && before == "in").then_some(open..at);
+                    before = "";
+                }
+            }
+            _ if depth == 0 => {
+                tuple = None;
+                before = &source[start..at];
+            }
+            _ => (),
+        }
+    }
+    tuple
+}
+
 // Only postfix operations on tuples. An identical spelling in a pattern,
 // field access, string, comment, or longer identifier is not an operator.
 fn scalar(
@@ -162,6 +346,8 @@ fn scalar(
     let bytes = source.as_bytes();
     let mut at = span.start;
     let mut tuple = false;
+    // The previous token, to tell values from field positions and variant tags.
+    let mut last = "";
     while at < span.end {
         let start = at;
         let c = bytes[at];
@@ -173,6 +359,22 @@ fn scalar(
             at = next;
             if c != b'"' {
                 continue;
+            }
+        } else if c.is_ascii_digit() || (c == b'-' && bytes.get(at).is_some_and(u8::is_ascii_digit))
+        {
+            // Include a fraction or exponent, to pass over floats.
+            let field = last == ".";
+            while at < span.end
+                && (bytes[at].is_ascii_alphanumeric()
+                    || (!field
+                        && bytes[at] == b'.'
+                        && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)))
+            {
+                at += 1;
+            }
+            let arm = source[at..span.end].trim_start().starts_with('(');
+            if !field && !arm && !matches!(last, "branch" | "inject" | "map_variant") {
+                increment(source, start..at, edit);
             }
         } else if c.is_ascii_alphabetic() || c == b'_' {
             while at < span.end && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
@@ -199,6 +401,7 @@ fn scalar(
             }
         }
         tuple = c == b')';
+        last = &source[start..at];
     }
 }
 

@@ -10,6 +10,23 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 EXAMPLE = HERE / "example" / "keep.ddp"
+ORDERED = HERE / "example" / "ordered.ddp"
+
+# Feed one undo and one refusal per key, and compare the keys that stay valid.
+ORDER = """
+import os, subprocess
+cases = {cases}
+rows = [f"feed p {{i}} {{k}} val={{v}} time=0" for k, pair, _ in cases for i, v in enumerate(pair)]
+source = open(os.environ["DDIR_PROGRAM"]).read()
+script = ["load p begin", source, "p end-load", *rows, "seal p 0 1", "seal p 1 1", "peek p::valid as-of 0", "exit", ""]
+out = subprocess.run(["target/debug/ddir_server"], input="\\n".join(script), text=True, capture_output=True,
+                     env=dict(os.environ, DDIR_BIND="127.0.0.1:0", DDIR_WS_BIND="127.0.0.1:0"))
+lines = out.stdout.splitlines()
+if out.returncode or not any(l.endswith("ok as-of=0") for l in lines) or any(" err " in l for l in lines):
+    exit(2)
+got = sorted(l.split(" data ", 1)[1] for l in lines if " data " in l)
+exit(got != sorted(f"{{k}} val={{pair[0]}}" for k, pair, valid in cases if valid))
+"""
 
 
 class Campaign(unittest.TestCase):
@@ -52,6 +69,24 @@ class Campaign(unittest.TestCase):
             test = 'import os\nif " ge)" in open(os.environ["DDIR_PROGRAM"]).read(): ' + action
             code, rows = self.run_cases({"test": test}, "--timeout", "1")
             self.assertEqual((code, rows[0]["status"]), (2, expected))
+
+    def test_a_suite_that_ignores_order_leaves_survivors(self):
+        # (key, (undo position, refusal position), whether the undo counts)
+        after, before, tie = (1, (5, 3), True), (2, (3, 5), False), (3, (4, 4), False)
+        cases = {
+            "only the accepted undo": ([after], {"* @lt(f, p)", "lt"}),
+            "and one that comes first": ([after, before], {"lt"}),
+            "and a tie": ([after, before, tie], set()),
+        }
+        for name, (rows, survivors) in cases.items():
+            with self.subTest(name):
+                code, found = self.run_cases(
+                    {"order": ORDER.format(cases=rows)}, "--jobs", "4",
+                    programs=[ORDERED], families="join,comparison",
+                )
+                self.assertEqual({r["before"] for r in found if r["status"] == "survived"}, survivors)
+                self.assertFalse([r for r in found if r["status"] in ("error", "timeout")])
+                self.assertEqual(code, int(bool(survivors)))
 
     def test_several_files_reach_the_test_as_a_directory(self):
         source = EXAMPLE.read_text().splitlines(keepends=True)

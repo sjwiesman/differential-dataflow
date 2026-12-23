@@ -11,8 +11,8 @@ let x = input 0 : (int, int);
 output "kept" = x | filter((_, n) -> (n, 0) gt) | distinct;
 ```
 
-There are three edits to try: drop the `filter`, turn its `gt` into `ge`, and drop the `distinct`.
-A test that feeds a zero catches the first two, and a test that feeds a row twice catches the third.
+There are four edits to try: drop the `filter`, turn its `0` into `1` or its `gt` into `ge`, and drop the `distinct`.
+A test that feeds a zero catches the first and third, and a test that feeds a one twice catches the others.
 
 Run them from the workspace root (`run.py` needs Python 3.10+ and POSIX):
 
@@ -23,7 +23,7 @@ python3 interactive/mutate/run.py interactive/mutate/example/keep.ddp interactiv
 ```
 
 `list` shows the edits, and `run.py` reports each one as killed or survived.
-Take the `boundary` test out of `tests.json` and two of the three survive.
+Take the `boundary` test out of `tests.json` and two of the four survive.
 
 Large programs have many edits, and each is planned afresh.
 `--binding PATH`, `--function PATH` and `--changed-since REV` restrict them to part of the program, and `--jobs N` works on several at once.
