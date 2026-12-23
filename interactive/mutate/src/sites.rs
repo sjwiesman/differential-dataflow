@@ -1,5 +1,6 @@
 //! Generate single-site edits in original source coordinates. Replanning
 //! the edited source rebinds scalar slots in their original type scope.
+use crate::program::Program;
 use interactive::parse::pipe::located::{Binding, Operator};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,19 +24,21 @@ pub struct Site {
     pub id: String,
     pub binding: String,
     pub family: &'static str,
+    /// The file, with a line, column and span relative to it.
+    pub file: String,
     pub line: usize,
     pub column: usize,
     pub span: Range<usize>,
     pub before: String,
-    pub after: &'static str,
+    pub after: String,
     pub probe: String,
+    #[serde(skip)]
+    pub edit: [(Range<usize>, String); 1],
 }
 
 impl Site {
-    pub fn apply(&self, source: &str) -> String {
-        let mut text = source.to_owned();
-        text.replace_range(self.span.clone(), self.after);
-        text
+    pub fn apply(&self, program: &Program) -> String {
+        program.edit(&self.edit)
     }
 }
 
@@ -59,27 +62,31 @@ fn identity(binding: &Binding) -> String {
     format!("{kind}{}", binding.path.join("::"))
 }
 
-pub fn enumerate(source: &str, binding: &Binding) -> Vec<Site> {
+pub fn enumerate(program: &Program, binding: &Binding) -> Result<Vec<Site>, String> {
+    let source = program.text.as_str();
+    let (file, base) = program.locate(&binding.span)?;
     let name = binding.path.join("::");
     let identity = identity(binding);
     let mut sites = Vec::new();
     let mut counts = BTreeMap::new();
-    let mut edit = |family, span: Range<usize>, after| {
+    let mut edit = |family: &'static str, span: Range<usize>, after: &str| {
         let before = &source[span.clone()];
         let key = format!("{identity}/{family}/{before}/{after}");
         let count = counts.entry(key.clone()).or_insert(0);
         *count += 1;
-        let prefix = &source[..span.start];
+        let prefix = &source[base..span.start];
         sites.push(Site {
             id: format!("{}-{count}", fingerprint(&key)),
             binding: name.clone(),
             family,
+            file: file.to_string(),
             line: 1 + prefix.bytes().filter(|&b| b == b'\n').count(),
             column: 1 + prefix.rsplit('\n').next().unwrap().chars().count(),
-            span,
+            span: span.start - base..span.end - base,
             before: before.to_string(),
-            after,
+            after: after.to_string(),
             probe: probe(&identity),
+            edit: [(span, after.to_string())],
         });
     };
     for operator in &binding.operators {
@@ -130,8 +137,19 @@ pub fn enumerate(source: &str, binding: &Binding) -> Vec<Site> {
             Operator::Scalar(span) => scalar(source, span.clone(), &mut edit),
         }
     }
-    sites.sort_by_key(|s| s.span.start);
-    sites
+    sites.sort_by_key(|s| s.edit[0].0.start);
+    Ok(sites)
+}
+
+/// The position after a comment or string at `at`, if one starts there.
+fn skip(bytes: &[u8], at: usize, end: usize) -> Option<usize> {
+    let find = |from: usize, c| (from..end).find(|&i| bytes[i] == c);
+    match bytes[at] {
+        b'#' => Some(find(at, b'\n').unwrap_or(end)),
+        b'-' if bytes.get(at + 1) == Some(&b'-') => Some(find(at, b'\n').unwrap_or(end)),
+        b'"' => Some(find(at + 1, b'"').map_or(end, |i| i + 1)),
+        _ => None,
+    }
 }
 
 // Only postfix operations on tuples. An identical spelling in a pattern,
@@ -139,7 +157,7 @@ pub fn enumerate(source: &str, binding: &Binding) -> Vec<Site> {
 fn scalar(
     source: &str,
     span: Range<usize>,
-    edit: &mut impl FnMut(&'static str, Range<usize>, &'static str),
+    edit: &mut impl FnMut(&'static str, Range<usize>, &str),
 ) {
     let bytes = source.as_bytes();
     let mut at = span.start;
@@ -151,17 +169,11 @@ fn scalar(
         if c.is_ascii_whitespace() {
             continue;
         }
-        if c == b'#' || (c == b'-' && bytes.get(at) == Some(&b'-')) {
-            while at < span.end && bytes[at] != b'\n' {
-                at += 1;
+        if let Some(next) = skip(bytes, start, span.end) {
+            at = next;
+            if c != b'"' {
+                continue;
             }
-            continue;
-        }
-        if c == b'"' {
-            while at < span.end && bytes[at] != b'"' {
-                at += 1;
-            }
-            at += 1;
         } else if c.is_ascii_alphabetic() || c == b'_' {
             while at < span.end && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
                 at += 1;
@@ -192,7 +204,7 @@ fn scalar(
 
 /// Inspect input and output of pipe stages, and the final value of each
 /// expression. Missing hits can mean an empty result, so they only rank tests.
-pub fn instrument(source: &str, bindings: &[Binding]) -> String {
+pub fn instrument(bindings: &[Binding]) -> Vec<(Range<usize>, String)> {
     let mut insertions = BTreeMap::new();
     for binding in bindings {
         let label = probe(&identity(binding));
@@ -205,9 +217,8 @@ pub fn instrument(source: &str, bindings: &[Binding]) -> String {
             }
         }
     }
-    let mut out = source.to_owned();
-    for (at, text) in insertions.into_iter().rev() {
-        out.insert_str(at, &text);
-    }
-    out
+    insertions
+        .into_iter()
+        .map(|(at, text)| (at..at, text))
+        .collect()
 }

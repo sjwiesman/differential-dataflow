@@ -26,7 +26,8 @@ python3 interactive/mutate/run.py interactive/mutate/example/keep.ddp interactiv
 Take the `boundary` test out of `tests.json` and two of the three survive.
 
 Large programs have many edits, and each is planned afresh.
-`--binding PATH`, `--function PATH` and `--changed-since REV` restrict them to part of the program.
+`--binding PATH`, `--function PATH` and `--changed-since REV` restrict them to part of the program, and `--jobs N` works on several at once.
+Bindings whose operators have no usable edits are listed at the end, as a clean result says nothing about them.
 
 ## Using your own tests
 
@@ -38,3 +39,6 @@ A test loads the program at `DDIR_PROGRAM` into a fresh server, and reports thro
 * 2 or more: the test itself broke, which says nothing about the mutant.
 
 [`check.py`](example/check.py) does this for the example, with one server session per test.
+
+A program can be split across files: list them in order, before `tests.json`.
+`DDIR_PROGRAM` is then all of them joined, and `DDIR_PROGRAM_DIR` is a directory holding each file under its own path.
