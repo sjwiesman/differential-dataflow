@@ -84,3 +84,44 @@ generation, encoding, trimming, decoding and checking are outside the timed inte
 Each read checks every ID and diff against the expected set. The single-query edit
 test replaces successive groups of 100 documents with `red Data tag1`. RSS is sampled
 once per second and includes temporary work. The client stops the server above 8 GiB.
+
+## Ranked JSON queries
+
+[bench_ranked.py](bench_ranked.py) exercises the [turbopuffer query adapter](../../examples/pdf_search/QUERIES.md)
+and [BM25 program](../../examples/pdf_search/bm25.ddp). It uses the first million eligible
+comment lines from locally cached crates.io Rust sources, in sorted file order. Each
+document is a comment of at least six whitespace-separated words from a source line of
+at most 256 bytes. Duplicates are retained. The corpus depends on the local Cargo cache.
+This is a short technical text workload. Full PDF pages have different lengths and term
+distributions.
+
+```sh
+python3 -B interactive/bench/search/bench_ranked.py --rounds 20
+python3 -B interactive/bench/search/bench_ranked.py --rounds 10 --edits 10
+```
+
+The driver builds the index once and shuffles 12 fixed queries each round using seed
+42. They include common and selective terms such as `the`, `out of bounds` and
+`connection timeout`. A full warmup round precedes measurement. Each timed request
+parses JSON, replaces the previous query, reads the top ten IDs and scores from DDIR
+and serializes the response. It checks the count and ordering outside the timed
+interval. The edit run also replaces ten successive input rows per query by appending
+the word `memory`, including retractions and reindexing in the same epoch. This is
+a single client, without independent writers or network traffic.
+
+Local arm64 Mac, four workers, release server, one million documents. Loading took
+8.68 seconds and building the index took 4.83 seconds on the read-only run.
+The table reports nearest-rank percentiles in milliseconds.
+
+| Warm BM25 top 10 | Requests | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| Queries only | 240 | 3.63 | 9.24 | 12.12 |
+| Ten replacements per query | 120 | 15.72 | 25.86 | 29.56 |
+
+These results cover the resident DDIR top-ten path, including DDIR tokenization
+and final ranking. Filters, composite rankings, vector scans and aggregations use
+separate downstream DDIR plans and were outside this measurement. The sub-10 ms goal remains open for updates and
+the read-only tail. In an earlier version, shrinking blocks from 8,192 to 1,024 documents improved the mixed
+workload's median to 11.37 ms but increased read-only p95 to 13.10 ms. The example
+keeps 8,192. It selects the ten shortest documents per term frequency within each
+block before merging across blocks, so updates can revise the local shortlist.

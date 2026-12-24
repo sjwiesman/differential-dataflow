@@ -1,0 +1,88 @@
+-- Identical tokenization for indexed fields and probes. Each term key includes
+-- its field and the complete UTF-8 token, so distinct terms cannot collide.
+let documents = input 0 : (int, (int, List(int)))
+    | map((doc,(field,text)) -> (doc,(field,text split " " map (w -> (w len,w)) filter)));
+-- (clause, (field, last_as_prefix, normalized query, offset, end)). Prefix matching is
+-- evaluated downstream. Only complete terms contribute BM25 weights.
+let requests = input 1 : (int, (int, int, List(int), int, int));
+let probes = requests
+    | flatmap((clause,(field,prefix,text,_,_)) ->
+        let words = text split " " map (w -> (w len,w)) filter in
+        let keep = (words len,prefix) sub in
+        let terms = (keep, ((0,words len) range,words) zip) cap_list
+            map ((n,(i,w)) -> ((i,n) lt,(w,()))) filter group in
+        let single = ((clause,-1) eq,(terms len,1) eq) and in
+        (((single,-2,clause) select,field),terms) cap_list
+            map (((c,f),(word,instances)) -> ((f,word),(c,f,instances len))));
+
+let lengths = documents | map((_, (field, words)) -> (field, words len));
+let total = lengths | sum;
+let stats = lengths | count | join(total, (field, (n, size)) ->
+    (field, (n, (size to_float, n to_float) div)));
+let postings = documents | flatmap((doc, (field, words)) ->
+    let groups = words map (term -> (term, ())) group in
+    ((field, doc, words len), groups) cap_list map (((f, d, len), (word, items)) ->
+        ((f, word), (d, len, items len))));
+let frequency = postings | count;
+
+-- Attach corpus statistics to query terms before expanding the postings.
+let weights = probes
+    | join(frequency, (term, ((clause, field, qtf), df)) -> (field, (term, clause, qtf, df)))
+    | join(stats, (_, ((term, clause, qtf, df), (n, avg))) ->
+        let idf = ((n to_float, 1.0) add, (df to_float, 0.5) add) div call fln in
+        let boost = ((9.0, qtf to_float) mul, (8.0, qtf to_float) add) div in
+        (term, (clause, (idf, boost) mul, avg)));
+
+-- Pack posting lists in blocks so we can score and sum many documents
+-- together. A document belongs to the same block in every posting list.
+let blocks = postings | map((term, entry) -> ((term, (entry.0, 8192) div), entry))
+    | reduce((_, vals) -> (vals map ((entry, _) -> entry), 1) enlist)
+    | map(((term, block), entries) -> (term, (block, entries)));
+-- For fixed term frequency a shorter document always scores at least as
+-- highly. Break ties by document ID. This bound is independent of the
+-- current corpus statistics and only applies to unfiltered single terms.
+let shortest = blocks | flatmap((term, (_, entries)) ->
+    let grouped = entries map ((doc, len, tf) -> (tf, (len, doc))) group in
+    (term, grouped) cap_list map ((t, (tf, docs)) ->
+        ((t, tf), docs sort_limit 10) cap_list) flatten)
+    | reduce(limit 10, (_, vals) -> vals)
+    | map(((term, tf), (len, doc)) -> (term, (0, (doc, len, tf) enlist)));
+let candidates = (weights | filter((_, (c, _, _)) -> (c, -2) eq) | join(shortest))
+               + (weights | filter((_, (c, _, _)) -> (c, -2) ne) | join(blocks));
+let parts = candidates
+    | map((term, ((clause, weight, avg), (block, entries))) ->
+        let scores = ((weight, avg), entries) cap_list map (((w, mean), (doc, len, tf)) ->
+            let norm = (0.3, (0.9, (len to_float, mean) div) mul) add in
+            let saturation = ((2.2, tf to_float) mul, (tf to_float, norm) add) div in
+            (doc, (w, saturation) mul)) in
+        ((clause, block), (term, scores)));
+-- For a single term each candidate already has its final score. Otherwise
+-- sum all contributions in each block before discarding any candidates.
+let single = parts | filter(((c, _), _) -> (c, -2) eq)
+    | flatmap((_, (_, scores)) ->
+        scores map ((doc, score) -> ((), (score neg, doc))));
+let combined = parts | filter(((c, _), _) -> (c, -1) eq)
+    | reduce((_, vals) ->
+        let rows = vals map (((_, scores), _) -> scores) flatten in
+        rows group map ((doc, terms) -> (terms fold_add neg, doc)) sort_limit 10 map (v -> (v, 1)))
+    | map((_, entry) -> ((), entry));
+
+-- A global winner must be among the best ten in its own block.
+-- Simple BM25 is served directly. Emit the requested page with its final
+-- zero-based result positions, including for a limit smaller than ten.
+let page = requests | filter((c,_) -> (c,-1) eq)
+    | map((_,(_,_,_,start,end)) -> ((),(start,end)));
+let top = single + combined
+    | reduce(limit 10, (_,vals) -> ((0,vals len) range, vals) zip
+        map ((i,((negated,doc),_)) -> ((i,doc,negated neg),1)))
+    | join(page)
+    | filter((_,((i,_,_),(start,end))) -> ((i,start) ge,(i,end) lt) and)
+    | map((_,((i,doc,score),(start,_))) -> ((i,start) sub,(doc,score)));
+
+-- The downstream DDIR plan filters and combines these clause scores.
+let full = parts | filter(((c, _), _) -> (c, 0) ge)
+    | reduce((_, vals) ->
+        let rows = vals map (((_, scores), _) -> scores) flatten in
+        rows group map ((doc, terms) -> ((doc, terms fold_add), 1)))
+    | map(((clause, _), (doc, score)) -> (clause, (doc, score)));
+output "scores" = full + top;
