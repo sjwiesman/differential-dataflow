@@ -24,6 +24,7 @@ After an intended change, `UPDATE_RECIPES=1 cargo test --release -p ddir-server 
 | [`connected_components`](connected_components.ddp) | `delay` holds back large labels, so small ones spread first | label propagation, prioritized iteration |
 | [`shortest_paths`](shortest_paths.ddp) | `delay` to bucket `d / Δ`, spaced several rounds apart | weighted shortest paths, delta stepping |
 | [`triangles`](triangles.ddp) | `lift` and `half_join` along each use of a relation | multiway joins without large intermediate results |
+| [`full_text`](full_text.ddp) | probe the rarest term, then check the candidate documents | live full-text AND search over changing documents and queries ([benchmarks](../../bench/search/README.md)) |
 
 Two facts the recipes lean on:
 - **Inputs are multisets.** A row's count is the sum of its diffs, so a second put of a key adds a second row; replacing a value is a program's job, as in `upsert`.

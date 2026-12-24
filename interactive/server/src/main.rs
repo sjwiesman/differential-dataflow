@@ -213,8 +213,8 @@ fn main() {
 }
 
 /// Spawn a TcpListener accept loop that hands each accepted stream to a
-/// per-connection session function. Returns `None` if the bind itself
-/// failed (logged, but non-fatal — other transports still work).
+/// per-connection session function. An empty address disables this listener.
+/// Bind failures are logged but non-fatal — other transports still work.
 fn spawn_listener<F>(
     bind: &str,
     label: &'static str,
@@ -224,6 +224,9 @@ fn spawn_listener<F>(
 where
     F: Fn(TcpStream, ControlHandle) -> Result<(), String> + Send + Sync + 'static,
 {
+    if bind.is_empty() {
+        return None;
+    }
     match TcpListener::bind(bind) {
         Ok(listener) => {
             let address = listener.local_addr().expect("bound listener has an address");

@@ -1,0 +1,48 @@
+-- Live full-text AND search. Keep one row per id in each input. To edit a row,
+-- retract its old text and insert its new text at the same time.
+type Text = List(int);
+let documents = input 0 : (int, Text);
+let queries = input 1 : (int, Text);
+
+-- Use the same analyzer on both sides. Words are runs of ASCII letters and
+-- digits, folded to lowercase. Repetitions and word order do not matter.
+let tagged = (documents | map((id, text) -> ((0, id), text)))
+           + (queries | map((id, text) -> ((1, id), text)));
+let analyzed = tagged | map((key, text) ->
+    let normalized = text map (b ->
+        let upper = ((b, 65) ge, (b, 90) le) and in
+        let lower = ((b, 97) ge, (b, 122) le) and in
+        let digit = ((b, 48) ge, (b, 57) le) and in
+        (upper, (b, 32) add, ((lower, digit) or, b, 32) select) select) in
+    (key, normalized split " " map (w -> (w len, w)) filter dedup));
+let docs = analyzed | filter(((kind, _), _) -> (kind, 0) eq)
+                    | map(((_, id), words) -> (id, words));
+let requests = analyzed | filter(((kind, _), _) -> kind)
+                        | map(((_, id), words) -> (id, words));
+
+-- Search plan
+-- One posting per (term hash, document). A hash collision can only add
+-- candidates. The last join checks the actual words in each candidate.
+let postings = docs | flatmap((doc, words) ->
+    (doc, words map (w -> w hash) dedup) cap_list map ((d, h) -> (h, d)));
+let frequency = postings | count;
+
+-- Pick the shortest posting list for each query. If any hash is missing
+-- there is no match. An empty query produces no probes.
+let probes = requests | flatmap((q, words) ->
+    let hashes = words map (w -> w hash) dedup in
+    ((q, hashes len), hashes) cap_list map ((key, h) -> (h, key)));
+let anchors = probes
+    | join(frequency, (h, (key, n)) -> (key, (n, h)))
+    | reduce(((_, needed), vals) ->
+        ((vals len, needed) eq, (vals head .0.1, 1)) enlist filter)
+    | map(((q, _), h) -> (q, h));
+
+let candidates = anchors
+    | join(requests, (q, (h, words)) -> (h, (q, words)))
+    | join(postings, (_, (request, doc)) -> (doc, request));
+output "hits" = candidates
+    | join(docs, (doc, ((q, wanted), words)) ->
+        (q, (doc, (wanted, words) find map ((lo, hi) -> (hi, lo) gt) fold_all)))
+    | filter((_, (_, ok)) -> ok)
+    | map((q, (doc, _)) -> (q, doc));

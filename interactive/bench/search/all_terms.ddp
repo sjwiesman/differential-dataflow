@@ -1,0 +1,10 @@
+-- After the recipe's analyzer. Each doc and query has a set of words.
+let postings = docs | flatmap((doc, words) ->
+    (doc, words) cap_list map ((d, w) -> (w, d)));
+let probes = requests | flatmap((q, words) ->
+    ((q, words len), words) cap_list map ((key, w) -> (w, key)));
+output "hits" = probes
+    | join(postings, (_, (key, doc)) -> ((key, doc), ()))
+    | count
+    | filter((((_, needed), _), found) -> (needed, found) eq)
+    | map((((q, _), doc), _) -> (q, doc));

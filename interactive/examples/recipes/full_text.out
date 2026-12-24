@@ -1,0 +1,30 @@
+_1 ok installed "search"
+_2 ok fed "search" input 0 at t=0
+_3 ok fed "search" input 0 at t=0
+_4 ok fed "search" input 0 at t=0
+_5 ok fed "search" input 1 at t=0
+_6 ok fed "search" input 1 at t=0
+_7 ok fed "search" input 1 at t=0
+_8 ok fed "search" input 1 at t=0
+_9 ok sealed "search" input 0 to 1
+_10 ok sealed "search" input 1 to 1
+_11 data 1 val=1
+_11 data 2 val=1
+_11 ok as-of=0
+_12 ok fed "search" input 0 at t=1
+_13 ok fed "search" input 0 at t=1
+_14 ok fed "search" input 0 at t=1
+_15 ok sealed "search" input 0 to 2
+_16 ok sealed "search" input 1 to 2
+_17 data 2 val=4
+_17 data 3 val=1
+_17 ok as-of=1
+_18 ok fed "search" input 0 at t=2
+_19 ok fed "search" input 1 at t=2
+_20 ok fed "search" input 0 at t=2
+_21 ok sealed "search" input 0 to 3
+_22 ok sealed "search" input 1 to 3
+_23 data 1 val=5
+_23 data 2 val=5
+_23 ok as-of=2
+_24 ok bye

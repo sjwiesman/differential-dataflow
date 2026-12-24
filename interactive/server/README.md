@@ -57,7 +57,9 @@ Every feed supplies its update times, either in the rows or on the header. Write
 Run `cargo run -p ddir-server`, then connect a line-oriented client to TCP port
 7777. The same protocol is available
 over WebSocket on port 7778. Set `DDIR_BIND` or `DDIR_WS_BIND` to change those
-defaults. `DDIR_DIAGNOSTICS=1` turns on diagnostics: the server's own logging
+defaults. An empty address disables that listener. Set both to empty strings
+to use only stdin and stdout, as in the [PDF search example](../examples/pdf_search/README.md).
+`DDIR_DIAGNOSTICS=1` turns on diagnostics: the server's own logging
 becomes the `diag.*` collections, sampled by `diag` (see `interactive/src/diag.rs`), and
 the views in [`diag.ddp`](diag.ddp) are installed as program `diag`, so
 `peek diag::time_by_statement` reads time by program statement like any other

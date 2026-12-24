@@ -1,0 +1,20 @@
+-- After the recipe's analyzer. Pack a term's postings into sorted lists
+-- so an edit rebuilds at most one block per changed term.
+let postings = docs | flatmap((doc, words) ->
+    (doc, words) cap_list map ((d, w) -> ((w, (d, 1024) div), d)))
+    | reduce((_, vals) -> (vals map ((d, _) -> d), 1) enlist)
+    | map(((w, block), ids) -> (w, (block, ids)));
+let probes = requests | flatmap((q, words) ->
+    ((q, words len), words) cap_list map ((key, w) -> (w, key)));
+
+-- Keep the term in the value to distinguish equal lists. Shortest first.
+let groups = probes
+    | join(postings, (w, (key, (block, ids))) -> ((key, block), (ids len, w, ids)))
+    | reduce((((_, needed), _), vals) ->
+        ((vals len, needed) eq, (vals map (((_, _, ids), _) -> ids), 1)) enlist filter);
+output "hits" = groups | flatmap((((q, _), _), lists) ->
+    let rest = ((1, lists len) range, lists) gather in
+    let hits = (lists head, rest) fold ((acc, ids) ->
+        let keep = (acc, ids) find map ((lo, hi) -> (hi, lo) gt) in
+        (keep, acc) zip filter) in
+    (q, hits) cap_list);

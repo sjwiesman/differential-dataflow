@@ -1,0 +1,34 @@
+# Live full-text search. Text is a list of bytes in a feed.
+load search from examples/recipes/full_text.ddp
+
+# Documents 1-3 are "Red fox!", "RED red" and "foxes".
+feed search 0 1 val=list(82,101,100,32,102,111,120,33) time=0
+feed search 0 2 val=list(82,69,68,32,114,101,100) time=0
+feed search 0 3 val=list(102,111,120,101,115) time=0
+# Queries 1-4 are "red RED fox", "fox", "red oak" and "!".
+# Only document 1 matches the first two. "foxes" is a different word.
+feed search 1 1 val=list(114,101,100,32,82,69,68,32,102,111,120) time=0
+feed search 1 2 val=list(102,111,120) time=0
+feed search 1 3 val=list(114,101,100,32,111,97,107) time=0
+feed search 1 4 val=list(33) time=0
+seal search 0 1
+seal search 1 1
+peek search::hits
+
+# Replace document 1 with "Red oak" and add "fox". Both words of query 1
+# still occur in the corpus, but no document has both.
+feed search 0 1 val=list(82,101,100,32,102,111,120,33) time=1 diff=-1
+feed search 0 1 val=list(82,101,100,32,111,97,107) time=1
+feed search 0 4 val=list(102,111,120) time=1
+seal search 0 2
+seal search 1 2
+peek search::hits
+
+# Delete document 4, withdraw query 3 and add "fox red".
+feed search 0 4 val=list(102,111,120) time=2 diff=-1
+feed search 1 3 val=list(114,101,100,32,111,97,107) time=2 diff=-1
+feed search 0 5 val=list(102,111,120,32,114,101,100) time=2
+seal search 0 3
+seal search 1 3
+peek search::hits
+exit
