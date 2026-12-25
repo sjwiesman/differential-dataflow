@@ -1,0 +1,21 @@
+[package]
+name = "ddir-wasm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "WebAssembly scalar functions for DDIR programs, over corgi columns."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+corgi = { git = "https://github.com/frankmcsherry/WIP", rev = "ade1df0e4c46c9b06b3aa2cb4bb9a07ededfec7e" }
+interactive = { path = ".." }
+# 36 is the long-term support release that the workspace's Rust version can build.
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+timely = { workspace = true }
+strsim = "0.11"
+wat = "1"

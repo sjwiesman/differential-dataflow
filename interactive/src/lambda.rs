@@ -23,7 +23,7 @@
 //!   write new slots from existing ones.
 //! - **Registered functions** ([`register`]): how an embedding program extends the language.
 //!
-//! Outside the crate, only [`Lambda`], [`Function`], [`register`] and [`lookup`] are public.
+//! Outside the crate, only [`Lambda`], [`Function`], [`register`], [`check_name`] and [`lookup`] are public.
 //!
 //! Corgi's types (`corgi::Shape` for shapes, `corgi::Graph` for compiled slots, `corgi::Handle` for
 //! columns) still appear outside this module, in the shapes pass and the runtime; this module is
@@ -275,10 +275,18 @@ fn functions() -> &'static std::sync::RwLock<std::collections::HashMap<String, F
     REGISTRY.get_or_init(Default::default)
 }
 
+/// Whether a function may be registered as `name`: any name but a builtin's or a keyword.
+pub fn check_name(name: &str) -> Result<(), String> {
+    if is_base_word(name) || crate::ir::KEYWORDS.contains(&name) {
+        return Err(format!("`{name}` is a builtin or keyword and cannot be registered"));
+    }
+    Ok(())
+}
+
 /// Register `f` under its name, for programs parsed afterwards (the parser resolves calls
 /// against the registry). Registering a name again replaces it; a name may not shadow a builtin.
 pub fn register(f: Function) {
-    assert!(!is_base_word(f.name()) && !crate::ir::KEYWORDS.contains(&f.name()), "`{}` is a builtin or keyword and cannot be registered", f.name());
+    if let Err(e) = check_name(f.name()) { panic!("{e}"); }
     assert!(matches!(f.input(), corgi::Shape::Unit | corgi::Shape::Prod(_)), "`{}`: a function's input is `()` or the tuple of its arguments", f.name());
     functions().write().unwrap().insert(f.name().to_string(), f);
 }

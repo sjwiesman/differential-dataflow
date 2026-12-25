@@ -107,6 +107,23 @@ fn alloc_connection_id() -> ConnectionId {
     NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Register the functions of each module that `DDIR_WASM` lists, a path list as in `PATH`.
+fn wasm_from_env() -> Result<(), String> {
+    let Some(paths) = std::env::var_os("DDIR_WASM") else { return Ok(()) };
+    #[cfg(not(feature = "wasm"))]
+    return Err(format!("cannot load {paths:?}: this server was built without `--features wasm`"));
+    #[cfg(feature = "wasm")]
+    {
+        for path in std::env::split_paths(&paths) {
+            let error = |e: String| format!("{}: {e}", path.display());
+            let wasm = std::fs::read(&path).map_err(|e| error(e.to_string()))?;
+            let names = ddir_wasm::register(&wasm, ddir_wasm::Options::default()).map_err(error)?;
+            eprintln!("{}: registered {}", path.display(), names.join(", "));
+        }
+        Ok(())
+    }
+}
+
 fn main() {
     let bind_addr = std::env::var("DDIR_BIND").unwrap_or_else(|_| "127.0.0.1:7777".to_string());
     let ws_bind = std::env::var("DDIR_WS_BIND").unwrap_or_else(|_| "127.0.0.1:7778".to_string());
@@ -123,6 +140,10 @@ fn main() {
     }
     if let Err(error) = control_loop::passes_from_env() {
         eprintln!("DDIR_PASSES: {error}");
+        std::process::exit(2);
+    }
+    if let Err(error) = wasm_from_env() {
+        eprintln!("DDIR_WASM: {error}");
         std::process::exit(2);
     }
 

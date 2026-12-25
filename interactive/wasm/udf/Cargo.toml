@@ -1,0 +1,10 @@
+[package]
+name = "ddir-udf"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Write WebAssembly scalar functions for DDIR programs."
+publish = false
+
+[lints]
+workspace = true

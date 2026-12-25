@@ -1,0 +1,22 @@
+[package]
+name = "udfs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Example scalar functions for DDIR. Build with `cargo build --release` in this directory."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ddir-udf = { path = "../../udf" }
+strsim = "0.11"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+# Its own workspace: it builds for another target.
+[workspace]

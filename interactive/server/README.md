@@ -69,6 +69,8 @@ threads (default 1). `DDIR_PASSES` chooses the passes install runs on each progr
 `dead-code` is on by default and runs before structural fusion in every optimizer
 round, removing unread computations and bindings while keeping root inputs.
 `all,-projection,-dead-code` disables that cleanup. None is needed to run a program; the server's `plan` command reports with the same choice.
+Built with `--features wasm`, the server registers the functions of each [WebAssembly module](../wasm/README.md)
+that `DDIR_WASM` lists (separated as in `PATH`) before it reads a command.
 
 Installed programs render on the Corgi backend.
 Fed text becomes columns at each input's declared shape.

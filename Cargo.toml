@@ -6,6 +6,8 @@ members = [
     "experiments",
     "interactive",
     "interactive/server",
+    "interactive/wasm",
+    "interactive/wasm/udf",
     #"tpchlike",
     #"doop",
     "mdbook",

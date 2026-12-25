@@ -363,7 +363,7 @@ Stages chain by juxtaposition, `xs map (x -> (x, 1) add) fold_add`, so nothing n
 | `s match (A (x -> e1), B (y -> e2))` | take a sum apart |
 | `s map_variant A (x -> e)` | change one variant |
 | `(x, c) branch Option map_variant None (_ -> ())` | `Some(x)` when `c` is nonzero, else `None` |
-| `x call name` | a host function, such as `fsqrt` or `bit_length` |
+| `x call name` | a host function, such as `fsqrt` or `bit_length`, or one from a [WebAssembly module](wasm/README.md) |
 | `e : shape` | an ascription: `e` has this shape |
 
 A lambda reads only its own input and literals; to use a list beside another value inside `map`, pair them first with `cap_list`.

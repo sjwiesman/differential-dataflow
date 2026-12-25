@@ -17,7 +17,12 @@ workspace = true
 differential-dataflow = { workspace = true }
 timely = { workspace = true }
 interactive = { path = ".." }
+ddir-wasm = { path = "../wasm", optional = true }
 mimalloc = "0.1.48"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 tungstenite = "0.26"
+
+[features]
+# Load WebAssembly functions at startup (`DDIR_WASM`). Off by default: it builds a compiler.
+wasm = ["dep:ddir-wasm"]
