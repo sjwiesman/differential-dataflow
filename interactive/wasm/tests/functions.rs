@@ -7,8 +7,11 @@ use ddir_wasm::{load, Failure, Options};
 use interactive::lambda::Function;
 
 /// A module of `functions`, `(name, type, body)`, where a body gives the function's result over
-/// `$rows` rows from `$args`. Its memory is one bump allocator, reset between batches.
-fn module(functions: &[(&str, &str, &str)]) -> Vec<u8> {
+/// `$rows` rows from `$args` and `$prepared`. Its memory is one bump allocator, reset between batches.
+fn module(functions: &[(&str, &str, &str)]) -> Vec<u8> { module_and("", functions) }
+
+/// The same, with other exports.
+fn module_and(exports: &str, functions: &[(&str, &str, &str)]) -> Vec<u8> {
     let mut text = String::from(r#"(module
         (memory (export "memory") 2)
         (global $top (mut i32) (i32.const 65536))
@@ -38,9 +41,9 @@ fn module(functions: &[(&str, &str, &str)]) -> Vec<u8> {
         text += &format!(r#"
             (data (i32.const {pair}) "{bytes}{ty}")
             (func (export "ddir-type:{name}") (result i32) (i32.const {pair}))
-            (func (export "ddir:{name}") (param $rows i32) (param $args i32) (result i32) (local $i i32) (local $out i32) (local $n i64) {body})"#);
+            (func (export "ddir:{name}") (param $rows i32) (param $args i32) (param $prepared i32) (result i32) (local $i i32) (local $out i32) (local $n i64) {body})"#);
     }
-    wat::parse_str(text + ")").unwrap()
+    wat::parse_str(text + exports + ")").unwrap()
 }
 
 /// The body that sets each row of one `int` result to `expr`, in row `$i`.
@@ -201,23 +204,79 @@ fn fuel_is_each_rows_own() {
     assert_eq!(options(&eval(&f, ints(&[vec![limit - 1; 500]]))), [Some(1); 500]);
 }
 
-/// Work that a module does once and keeps is not charged to the row that came first.
+/// Spin `n` times.
+fn spend(n: usize) -> String {
+    format!(r#"(local.set $n (i64.const {n}))
+        (loop $down (local.set $n (i64.sub (local.get $n) (i64.const 1))) (br_if $down (i64.gt_s (local.get $n) (i64.const 0))))"#)
+}
+
+/// A function `f` of one literal, where `prepare` gives an `i32` from `$literals`, and each row's result is `expr`.
+fn with_literal(ty: &str, prepare: &str, body: &str) -> Vec<u8> {
+    let export = format!(r#"(func (export "ddir-prepare:f") (param $literals i32) (result i32) (local $n i64) {prepare})"#);
+    module_and(&export, &[("f", ty, body)])
+}
+
+/// Literals are prepared once each, across batches, and apart from the rows, which each get their own.
 #[test]
-fn kept_work_has_its_own_fuel() {
-    let spend = |n: usize| format!(r#"(local.set $n (i64.const {n}))
-        (loop $down (local.set $n (i64.sub (local.get $n) (i64.const 1))) (br_if $down (i64.gt_s (local.get $n) (i64.const 0))))"#);
-    let keep = |n| format!("(if (i32.eqz (global.get $kept)) (then {} (global.set $kept (i32.const 1)) (return (i32.const 0))))", spend(n));
+fn literals_are_prepared_once() {
+    // How many were prepared when this one was.
+    let count = "(global.set $kept (i32.add (global.get $kept) (i32.const 1))) (global.get $kept)";
+    let ty = "(int) -> (int) -> (int, int)";
+    // The other argument goes back as it came, beside the count.
+    let body = format!(r#"(drop (block (result i32) {}))
+        (local.set $i (call $alloc (i32.const 16)))
+        (i64.store (local.get $i) (i64.load (local.get $out)))
+        (i64.store offset=8 (local.get $i) (i64.load (local.get $args)))
+        (local.get $i)"#, each("(i64.extend_i32_s (local.get $prepared))"));
+    let f = one(&with_literal(ty, count, &body), Options { failure: Failure::Panic, ..Options::default() });
+    let run = |literals: Vec<i64>| {
+        let others: Vec<i64> = (0..literals.len() as i64).collect();
+        let out = eval(&f, ints(&[literals, others.clone()]));
+        assert_eq!(*out.root().child(1).unwrap().ints(), others);
+        out.root().child(0).unwrap().ints().to_vec()
+    };
+    assert_eq!(run(vec![5, 5, 7, 5]), [1, 1, 2, 1]);
+    assert_eq!(run(vec![7, 9, 5]), [2, 3, 1]);
+    assert_eq!(run(vec![5; 20_000]), [1; 20_000]);
+}
+
+/// A literal that cannot be prepared fails its own rows, and no others.
+#[test]
+fn a_bad_literal_fails_its_rows() {
+    let prepare = "(i32.wrap_i64 (i64.div_s (i64.const 1000) (i64.load (i32.load (local.get $literals)))))";
+    let body = each(&format!("(i64.div_s (i64.extend_i32_s (local.get $prepared)) {})", arg(0)));
+    let wasm = with_literal("(int) -> (int) -> int", prepare, &body);
+    let f = one(&wasm, Options::default());
+    let mut random = Random(5);
+    let literals: Vec<i64> = (0..300).flat_map(|_| { let l = random.below(4) as i64; vec![l; 1 + random.below(60)] }).collect();
+    let others: Vec<i64> = literals.iter().map(|_| random.below(20) as i64).collect();
+    let want: Vec<_> = literals.iter().zip(&others).map(|(&l, &x)| 1000i64.checked_div(l)?.checked_div(x)).collect();
+    assert_eq!(options(&eval(&f, ints(&[literals, others]))), want);
+    assert_eq!(options(&eval(&f, ints(&[vec![0; 20_000], vec![1; 20_000]]))), [None; 20_000]);
+
+    let strict = one(&wasm, Options { failure: Failure::Panic, ..Options::default() });
+    assert!(panics(|| eval(&strict, ints(&[vec![0, 0], vec![1, 1]]))).contains("divide by zero"));
+}
+
+/// Preparing is not charged to the row that came first.
+#[test]
+fn preparing_has_its_own_fuel() {
     let f = |once, always| {
-        let body = format!("{} {} {}", keep(once), spend(always), each("(i64.const 1)"));
-        one(&module(&[("f", "() -> int", &body)]), Options { fuel: Some(100_000), ..Options::default() })
+        let body = format!("{} {}", spend(always), each("(i64.const 1)"));
+        let wasm = with_literal("(int) -> () -> int", &format!("{} (i32.const 0)", spend(once)), &body);
+        one(&wasm, Options { fuel: Some(100_000), ..Options::default() })
     };
     // Each part takes well over half of the fuel. Neither may take more than all of it.
     for (once, always, want) in [(9_000, 9_000, Some(1)), (50_000, 1, None), (1, 50_000, None)] {
         let f = f(once, always);
-        for _ in 0..3 { assert_eq!(options(&eval(&f, |h| h.unit(2))), [want; 2], "{once}, {always}"); }
+        for _ in 0..3 { assert_eq!(options(&eval(&f, ints(&[vec![3, 3]]))), [want; 2], "{once}, {always}"); }
     }
-    let never = one(&module(&[("f", "() -> int", "(i32.const 0)")]), Options::default());
-    assert!(panics(|| eval(&never, |h| h.unit(1))).contains("no result, twice"));
+    // A function may take no literals, for work that needs none, or nothing at all.
+    for (ty, input) in [("() -> (int) -> int", Some(vec![1, 2])), ("() -> () -> int", None)] {
+        let four = one(&with_literal(ty, "(i32.const 4)", &each("(i64.extend_i32_s (local.get $prepared))")), Options::default());
+        let got = eval(&four, |h| match input { Some(xs) => { let xs = h.i64(xs); h.prod([xs]) }, None => h.unit(2) });
+        assert_eq!(options(&got), [Some(4); 2]);
+    }
 }
 
 /// The same for memory: together these rows need more than one row may.
@@ -268,6 +327,9 @@ fn broken_modules_are_refused() {
     assert!(refused(&wat::parse_str(r#"(module (import "wasi" "clock" (func)))"#).unwrap()).contains("imports `wasi.clock`"));
     assert!(refused(&wat::parse_str("(module)").unwrap()).contains("no `ddir-type:`"));
     assert!(refused(&module(&[("f", "(int) -> str", "(local.get $args)")])).contains("`f`: type"));
+    // Literals, or the export that takes them, without the other.
+    assert!(refused(&module(&[("f", "(int) -> (int) -> int", "(local.get $args)")])).contains("`f`: `ddir-prepare:`"));
+    assert!(refused(&with_literal("(int) -> int", "(i32.const 0)", "(local.get $args)")).contains("`f`: `ddir-prepare:`"));
     let no_call = r#"(module (memory (export "memory") 1) (func (export "ddir-type:f") (result i32) (i32.const 0)))"#;
     assert!(refused(&wat::parse_str(no_call).unwrap()).contains("`f`"));
 

@@ -13,12 +13,17 @@
 //! | `ddir:alloc` | `(bytes: i32) -> i32` | room for `bytes` bytes, 8-aligned, until the next reset |
 //! | `ddir:reset` | `()` | free what the last batch allocated |
 //! | `ddir-type:NAME` | `() -> i32` | the address of one `(ptr, len)` pair: the text of NAME's type |
-//! | `ddir:NAME` | `(rows: i32, args: i32) -> i32` | NAME over `rows` rows |
+//! | `ddir:NAME` | `(rows: i32, args: i32, prepared: i32) -> i32` | NAME over `rows` rows |
+//! | `ddir-prepare:NAME` | `(literals: i32) -> i32` | only if NAME takes literals: what `ddir:NAME` gets as `prepared` |
 //!
 //! A type is written `(int, List(byte)) -> float`, in DDIR's notation for shapes. `byte` is an
-//! `int` that crosses as one byte, so `List(byte)` is text.
+//! `int` that crosses as one byte, so `List(byte)` is text. With literals, it is
+//! `(List(byte)) -> (int) -> float`. A program passes the literals first, `("a", 1) call name`.
+//! `ddir-prepare:NAME` gets them as one row, once in each instance. What it returns, any 32 bits, goes to
+//! the calls of `ddir:NAME` for the rows that have those literals, along with the other arguments.
+//! They need not be literals in the program, but a call takes only rows that share them.
 //!
-//! `args`, and the address `ddir:NAME` returns, each point at an array of `(ptr: u32, len: u32)`
+//! `args`, `literals`, and the address `ddir:NAME` returns each point at an array of `(ptr: u32, len: u32)`
 //! pairs, one per lane, `len` counting elements. Lanes are little-endian and naturally aligned. A column's lanes, in order:
 //!
 //! | Type | Lanes |
@@ -48,11 +53,10 @@
 //!   a fresh instance.
 //!
 //! What is left to the author is that the function keeps no state that changes its answers. Memory
-//! outlives a call: an instance is reused until something in it fails. A module can use this to do
-//! work once, such as compiling a regex, but the work would count against the first row only, and a
-//! row within that much of its limit could fail in one batch and not in another. So `ddir:NAME` may
-//! return 0 instead of a result, when it has done such work. It is then called again with the same
-//! arguments, and the fuel it began with.
+//! outlives a call: an instance is reused until something in it fails. Work that the function does
+//! once and keeps counts against the first row only, so a row within that much of its limit could fail
+//! in one batch and not in another. Do such work in `ddir-prepare:NAME`, which has the limits of a
+//! row to itself. If it fails, so do all the rows with those literals.
 
 mod kernel;
 mod lanes;

@@ -55,11 +55,11 @@ fn jaro_winkler(h: &mut Heap<'_>, x: Handle) -> Handle {
 
 const PATTERN: &str = "(jon|john|jane) [a-z]+th$";
 
-/// `regex_match`, with its pattern compiled once. Gives only the matches, as every pattern compiles.
+/// `regex_match`, with its pattern compiled once.
 fn regex_match(h: &mut Heap<'_>, x: Handle) -> Handle {
     static REGEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(PATTERN).unwrap());
-    let (a, b) = h.unpair(x);
-    h.release(b);
+    let (pattern, a) = h.unpair(x);
+    h.release(pattern);
     let (a, a_bytes) = h.split_list(a);
     let out = {
         let xs = h.mask(&a_bytes);
@@ -101,7 +101,7 @@ fn main() {
     // What the first call for a pattern costs, and what calls would cost if none were kept.
     let first = {
         let f = load(&wasm, Options::default()).unwrap().into_iter().find(|f| f.name() == "regex_match").unwrap();
-        let call = || { let mut h = Heap::new(); let x = names_and_patterns(&mut h, 1, 1); let t = Instant::now(); std::hint::black_box(f.eval(&mut h, x)); t.elapsed() };
+        let call = || { let mut h = Heap::new(); let x = patterns_and_names(&mut h, 1, 1); let t = Instant::now(); std::hint::black_box(f.eval(&mut h, x)); t.elapsed() };
         [call(), call()]
     };
     let compiling = Instant::now();
@@ -116,7 +116,7 @@ fn main() {
         let functions = modes.each_ref().map(|(_, fs)| fs.iter().find(|f| f.name() == name).unwrap());
         let native = Native { input: functions[2].input().clone(), output: functions[2].output().clone(), body };
         for rows in [1, 10, 100, 10_000, 1_000_000] {
-            let input = corgi::build(|h| if name == "regex_match" { names_and_patterns(h, rows, 1) } else { column(h, native.input(), rows, 1) }).unwrap();
+            let input = corgi::build(|h| if name == "regex_match" { patterns_and_names(h, rows, 1) } else { column(h, native.input(), rows, 1) }).unwrap();
             // They are the same function, which is what makes the times worth comparing.
             let run = |f: &dyn HostKernel| {
                 let mut heap = Heap::new();
@@ -125,13 +125,12 @@ fn main() {
                 corgi::publish(&mut heap, out).unwrap()
             };
             let (a, b) = (run(&native), run(&**functions[2]));
-            if name == "regex_match" { assert_eq!(a.root().ints(), b.root().child(0).unwrap().ints()) }
-            else if native.output == Shape::Int { assert_eq!(a, b) } else {
+            if native.output == Shape::Int { assert_eq!(a, b) } else {
                 assert!(a.root().floats().iter().zip(b.root().floats()).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs()));
             }
             let [x, y, z] = functions.map(|f| time(&**f, &input));
             if name == "regex_match" && rows == 10_000 {
-                let varied = corgi::build(|h| names_and_patterns(h, rows, 10)).unwrap();
+                let varied = corgi::build(|h| patterns_and_names(h, rows, 10)).unwrap();
                 println!("{:<14}{rows:>9}{:>10}{:>10.1}{:>10.1}", "  10 patterns", "", time(&**functions[0], &varied), time(&**functions[1], &varied));
             }
             println!("{name:<14}{rows:>9}{:>10.1}{x:>10.1}{y:>10.1}{z:>16.1}", time(&native, &input));
@@ -139,8 +138,8 @@ fn main() {
     }
 }
 
-/// Names, each beside one of `patterns` patterns, that take turns.
-fn names_and_patterns(h: &mut Heap<'_>, rows: usize, patterns: usize) -> Handle {
+/// One of `patterns` patterns, that take turns, beside each name.
+fn patterns_and_names(h: &mut Heap<'_>, rows: usize, patterns: usize) -> Handle {
     let names = column(h, &Shape::List(Box::new(Shape::Int)), rows, 1);
     let (mut ends, mut bytes) = (Vec::new(), Vec::new());
     for i in 0..rows {
@@ -151,7 +150,7 @@ fn names_and_patterns(h: &mut Heap<'_>, rows: usize, patterns: usize) -> Handle 
     }
     let texts = h.u8(bytes);
     let texts = h.list_from_ends(ends, texts).unwrap();
-    h.prod([names, texts])
+    h.prod([texts, names])
 }
 
 /// Integers under a million, coordinates, and names.

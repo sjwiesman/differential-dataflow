@@ -24,14 +24,15 @@ extern "C" fn alloc(bytes: usize) -> *const u8 {
 extern "C" fn reset() {
     ARGUMENTS.with_borrow_mut(Vec::clear);
     RESULT.take();
-    crate::prepared::trim();
 }
 
-pub fn describe<'a, A: Arg<'a>, R: Ret>() -> *const Lane {
+/// The type `A -> B -> ..`, of what each of `parts` writes.
+pub fn describe(parts: &[fn(&mut String)]) -> *const Lane {
     let mut text = String::new();
-    A::ty(&mut text);
-    text.push_str(" -> ");
-    R::ty(&mut text);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 { text.push_str(" -> "); }
+        part(&mut text);
+    }
     finish(text.into_bytes())
 }
 
@@ -41,10 +42,24 @@ pub fn describe<'a, A: Arg<'a>, R: Ret>() -> *const Lane {
 #[inline(always)]
 pub unsafe fn run<'a, A: Arg<'a>, R: Ret<Column: 'static>>(_batch: &'a (), rows: usize, args: *const Lane, f: impl Fn(A) -> R) -> *const Lane {
     let column = unsafe { A::column(&mut Reader::new(args)) };
-    // What was prepared is kept. Ask to be called again, so that no row pays for it.
-    if crate::prepared::take_new() { return std::ptr::null(); }
     finish(R::collect(rows, |row| f(unsafe { A::get(&column, row) })))
 }
+
+/// Make the function that `f` returns, for as long as the instance lives.
+///
+/// # Safety
+/// As for [`run`], of one row.
+pub unsafe fn prepare<'a, A: Arg<'a>, F: 'static>(_batch: &'a (), args: *const Lane, f: impl Fn(A) -> F) -> *const () {
+    let column = unsafe { A::column(&mut Reader::new(args)) };
+    std::ptr::from_ref(Box::leak(Box::new(f(unsafe { A::get(&column, 0) })))).cast()
+}
+
+/// What [`prepare`] made. `F` often has no name, so its type is found from `_f`.
+///
+/// # Safety
+/// `at` must be what [`prepare`] gave for the same function.
+#[inline(always)]
+pub unsafe fn prepared<A, F: 'static>(_f: impl Fn(A) -> F, at: *const ()) -> &'static F { unsafe { &*at.cast() } }
 
 /// Keep a column until the next reset, and give its lanes.
 fn finish<C: Lanes + 'static>(column: C) -> *const Lane {

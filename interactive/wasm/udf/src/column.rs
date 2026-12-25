@@ -14,7 +14,7 @@ impl<'a> Reader<'a> {
 
     /// # Safety
     /// There must be a next lane, which holds elements of type `T`, valid for `'a`.
-    pub(crate) unsafe fn next<T>(&mut self) -> &'a [T] {
+    unsafe fn next<T>(&mut self) -> &'a [T] {
         let (at, len) = unsafe { self.next.read() };
         self.next = unsafe { self.next.add(1) };
         if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(at.cast(), len) } }
@@ -153,7 +153,7 @@ impl<T: Ret> Ret for Vec<T> {
 }
 
 /// The variant of each row, and which of that variant's rows it is.
-pub struct Tags<'a> { pub(crate) tags: &'a [u8], at: Vec<u32> }
+pub struct Tags<'a> { tags: &'a [u8], at: Vec<u32> }
 
 impl<'a> Tags<'a> {
     unsafe fn new(lanes: &mut Reader<'a>) -> Self {
@@ -163,7 +163,7 @@ impl<'a> Tags<'a> {
         Tags { tags, at }
     }
     #[inline(always)]
-    pub(crate) unsafe fn get(&self, row: usize) -> (u8, usize) { unsafe { (*self.tags.get_unchecked(row), *self.at.get_unchecked(row) as usize) } }
+    unsafe fn get(&self, row: usize) -> (u8, usize) { unsafe { (*self.tags.get_unchecked(row), *self.at.get_unchecked(row) as usize) } }
 }
 
 impl<'a, T: Arg<'a>> Arg<'a> for Option<T> {
@@ -218,8 +218,24 @@ impl Ret for () {
 }
 impl Lanes for () { fn lanes(&self, _: &mut impl FnMut(*const u8, usize)) {} }
 
+/// A row of arguments, to give to a function.
+pub trait Apply<Func> {
+    type Out;
+    fn apply(self, f: &Func) -> Self::Out;
+}
+impl<Out, Func: Fn() -> Out> Apply<Func> for () {
+    type Out = Out;
+    #[inline(always)]
+    fn apply(self, f: &Func) -> Out { f() }
+}
+
 macro_rules! tuple {
     ($($T:ident $i:tt),+) => {
+        impl<Out, $($T,)+ Func: Fn($($T),+) -> Out> Apply<Func> for ($($T,)+) {
+            type Out = Out;
+            #[inline(always)]
+            fn apply(self, f: &Func) -> Out { f($(self.$i),+) }
+        }
         impl<'a, $($T: Arg<'a>),+> Arg<'a> for ($($T,)+) {
             type Column = ($($T::Column,)+);
             fn ty(out: &mut String) { fields(out, &[$($T::ty),+]) }

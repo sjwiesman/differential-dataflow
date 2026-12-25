@@ -1,6 +1,7 @@
 //! Modules, their instances, and the host kernels that call them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use corgi::{Builder, Graph, Handle, Heap, HostKernel, NumOp, Op, Shape};
@@ -8,7 +9,7 @@ use interactive::lambda::Function;
 use wasmtime::{Config, Engine, ExternType, InstancePre, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::lanes::{Arg, Failed, Lanes, Out, Sink};
-use crate::types::{self, Type};
+use crate::types::{self, Signature, Type};
 
 /// The most rows one call passes: enough that the call costs nothing beside them, and few enough
 /// that their lanes stay in cache and that finding a failed row is quick.
@@ -16,6 +17,9 @@ const ROWS: usize = 8192;
 
 /// An idle instance keeps its memory, which never shrinks, only up to this many bytes.
 const IDLE_BYTES: usize = 64 << 20;
+
+/// And only if it was prepared for no more literals than this, as it cannot forget one.
+const IDLE_LITERALS: usize = 1024;
 
 /// What a program sees of a row that fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +71,12 @@ pub fn load(wasm: &[u8], options: Options) -> Result<Vec<Function>, String> {
     let mut instance = shared.instantiate()?;
     let functions = shared.names.iter().enumerate().map(|(index, name)| {
         let mut kernel = || -> Result<Function, String> {
-            let (args, result) = types::parse(&instance.type_text(name)?)?;
+            let Signature { literals, args, result } = types::parse(&instance.type_text(name)?)?;
+            if literals.is_some() != instance.functions[index].prepare.is_some() {
+                return Err("`ddir-prepare:` is for a function that takes literals, `(..) -> (..) -> ..`".into());
+            }
+            let fields: Vec<Shape> = literals.iter().chain([&args]).flat_map(Type::fields).map(Type::shape).collect();
+            let shape = if fields.is_empty() { Shape::Unit } else { Shape::Prod(fields) };
             let output = match shared.options.failure {
                 Failure::None => Shape::Sum(vec![Shape::Unit, result.shape()]),
                 Failure::Panic => result.shape(),
@@ -76,7 +85,7 @@ pub fn load(wasm: &[u8], options: Options) -> Result<Vec<Function>, String> {
             let input = some.input();
             let injected = some.add(Op::Inject(1, vec![Some(Shape::Unit), None]), vec![input]);
             let some = some.finish(injected);
-            Ok(Arc::new(Kernel { index, input: args.shape(), output, args, result, some, shared: Arc::clone(&shared) }))
+            Ok(Arc::new(Kernel { index, input: shape, output, literals, args, result, some, shared: Arc::clone(&shared) }))
         };
         kernel().map_err(|e| format!("`{name}`: {e}"))
     }).collect();
@@ -112,12 +121,15 @@ impl Shared {
         self.refuel(&mut store);
         let instance = self.start.instantiate(&mut store).map_err(text)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or("the module exports no `memory`")?;
-        let calls = self.names.iter()
-            .map(|name| instance.get_typed_func(&mut store, &format!("ddir:{name}")).map_err(|e| format!("`{name}`: {}", text(e))))
-            .collect::<Result<_, _>>()?;
+        let functions = self.names.iter().map(|name| {
+            let prepare = format!("ddir-prepare:{name}");
+            let prepare = instance.get_func(&mut store, &prepare).map(|_| instance.get_typed_func(&mut store, &prepare)).transpose();
+            let run = instance.get_typed_func(&mut store, &format!("ddir:{name}"));
+            prepare.and_then(|prepare| Ok(Exports { prepare, run: run? })).map_err(|e| format!("`{name}`: {}", text(e)))
+        }).collect::<Result<_, _>>()?;
         let alloc = instance.get_typed_func(&mut store, "ddir:alloc").map_err(text)?;
         let reset = instance.get_typed_func(&mut store, "ddir:reset").map_err(text)?;
-        Ok(Instance { instance, memory, alloc, reset, calls, store })
+        Ok(Instance { instance, memory, alloc, reset, functions, prepared: HashMap::new(), store })
     }
 
     fn refuel(&self, store: &mut Store<StoreLimits>) {
@@ -136,7 +148,8 @@ impl Shared {
     fn fresh(&self) -> Instance { self.instantiate().unwrap_or_else(|e| panic!("cannot instantiate a loaded module: {e}")) }
 
     fn put(&self, instance: Instance) {
-        if instance.memory.data_size(&instance.store) <= IDLE_BYTES { self.idle.lock().unwrap().push(instance); }
+        let small = instance.memory.data_size(&instance.store) <= IDLE_BYTES && instance.prepared.len() <= IDLE_LITERALS;
+        if small { self.idle.lock().unwrap().push(instance); }
     }
 }
 
@@ -145,9 +158,14 @@ struct Instance {
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
     reset: TypedFunc<(), ()>,
-    calls: Vec<TypedFunc<(u32, u32), u32>>,
+    functions: Vec<Exports>,
+    /// What `ddir-prepare` gave, by function and literals.
+    prepared: HashMap<(usize, Vec<u8>), u32>,
     store: Store<StoreLimits>,
 }
+
+/// `ddir-prepare:NAME`, if NAME takes literals, and `ddir:NAME`.
+struct Exports { prepare: Option<TypedFunc<u32, u32>>, run: TypedFunc<(u32, u32, u32), u32> }
 
 impl Instance {
     /// What `ddir-type:NAME` says.
@@ -156,6 +174,19 @@ impl Instance {
         let at = get.call(&mut self.store, ()).map_err(text)?;
         let bytes = Lanes::new(self.memory.data(&self.store), at).next(None, 1)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| "its type is not text".into())
+    }
+
+    /// Pass `rows` of `args`, in place of what was passed before, and give the address of their lanes.
+    fn pass(&mut self, args: &Arg<'_>, rows: Range<usize>) -> Result<u32, Failed> {
+        self.reset.call(&mut self.store, ())?;
+        let mut call = Call { instance: self, lanes: Vec::new() };
+        args.write(rows, &mut call)?;
+        let lanes = std::mem::take(&mut call.lanes);
+        call.alloc(8 * lanes.len(), |bytes| {
+            let words = lanes.iter().flat_map(|&(at, len)| [at, len]);
+            for (o, word) in bytes.chunks_exact_mut(4).zip(words) { o.copy_from_slice(&word.to_le_bytes()); }
+            Ok(())
+        })
     }
 }
 
@@ -185,6 +216,7 @@ impl Sink for Call<'_> {
 /// One function of a module.
 struct Kernel {
     index: usize,
+    literals: Option<Type>,
     args: Type,
     result: Type,
     input: Shape,
@@ -194,32 +226,56 @@ struct Kernel {
     shared: Arc<Shared>,
 }
 
+/// Rows to call the function on, which share row `run` of the literals.
+struct Batch { run: usize, rows: Range<usize> }
+
+/// Why a batch failed.
+enum Error { Literals(Failed), Rows(Failed) }
+
 impl Kernel {
-    /// Call the function on one range of rows and append its results to `out`, which a failure
-    /// leaves alone.
-    fn call(&self, instance: &mut Instance, args: &Arg<'_>, rows: std::ops::Range<usize>, out: &mut Out) -> Result<(), Failed> {
-        let n = rows.len();
+    /// Take the literals from the other arguments: a row for each run of rows that have the same,
+    /// and where each run ends.
+    fn split(&self, literals: &Type, heap: &mut Heap<'_>, input: Handle) -> (Handle, Vec<usize>, Handle) {
+        let rows = heap.rows(&input);
+        let mut tuple = |fields: Range<usize>| {
+            if fields.is_empty() { return heap.unit(rows); }
+            let fields: Vec<Handle> = fields.map(|i| heap.field_of(&input, i)).collect();
+            heap.prod(fields)
+        };
+        let n = literals.fields().len();
+        let (all, args) = (tuple(0..n), tuple(n..n + self.args.fields().len()));
+        heap.release(input);
+        let ends = heap.group_bounds(&all);
+        let starts: Vec<usize> = std::iter::once(0).chain(ends.iter().copied()).take(ends.len()).collect();
+        let each = heap.gather_rows(&all, &starts);
+        heap.release(all);
+        (each, ends, args)
+    }
+
+    /// What the function made of row `row` of `literals`, once for each instance.
+    fn prepare(&self, instance: &mut Instance, literals: &Arg<'_>, row: usize) -> Result<u32, Failed> {
+        let mut key = Vec::new();
+        literals.write(row..row + 1, &mut key)?;
+        let key = (self.index, key);
+        if let Some(&prepared) = instance.prepared.get(&key) { return Ok(prepared); }
         self.shared.refuel(&mut instance.store);
-        instance.reset.call(&mut instance.store, ())?;
-        let mut call = Call { instance, lanes: Vec::new() };
-        args.write(rows, &mut call)?;
-        let lanes = std::mem::take(&mut call.lanes);
-        let table = call.alloc(8 * lanes.len(), |bytes| {
-            let words = lanes.iter().flat_map(|&(at, len)| [at, len]);
-            for (o, word) in bytes.chunks_exact_mut(4).zip(words) { o.copy_from_slice(&word.to_le_bytes()); }
-            Ok(())
-        })?;
-        let Instance { calls, store, memory, .. } = instance;
-        let mut at = calls[self.index].call(&mut *store, (n as u32, table))?;
-        if at == 0 {
-            // It did work that it keeps. The rows get the fuel they would have had if the work had
-            // been done before, so whether they fail does not depend on who came first.
-            self.shared.refuel(store);
-            at = calls[self.index].call(&mut *store, (n as u32, table))?;
-            assert!(at != 0, "WebAssembly function `{}` returned no result, twice", self.name());
-        }
+        let at = instance.pass(literals, row..row + 1)?;
+        let prepare = instance.functions[self.index].prepare.as_ref().expect("checked when loaded");
+        let prepared = prepare.call(&mut instance.store, at)?;
+        instance.prepared.insert(key, prepared);
+        Ok(prepared)
+    }
+
+    /// Call the function on one batch and append its results to `out`, which a failure leaves alone.
+    fn call(&self, instance: &mut Instance, literals: Option<&Arg<'_>>, args: &Arg<'_>, batch: &Batch, out: &mut Out) -> Result<(), Error> {
+        let prepared = literals.map_or(Ok(0), |l| self.prepare(instance, l, batch.run)).map_err(Error::Literals)?;
+        // Its own fuel, so that no row pays for what was prepared, whichever came first.
+        self.shared.refuel(&mut instance.store);
+        let n = batch.rows.len();
+        let at = instance.pass(args, batch.rows.clone()).map_err(Error::Rows)?;
+        let at = instance.functions[self.index].run.call(&mut instance.store, (n as u32, at, prepared)).map_err(Error::Rows)?;
         // Not a failed row: nothing this function returns can be believed.
-        out.read(n, &mut Lanes::new(memory.data(&*store), at))
+        out.read(n, &mut Lanes::new(instance.memory.data(&instance.store), at))
             .unwrap_or_else(|e| panic!("WebAssembly function `{}` returned {e}", self.name()));
         Ok(())
     }
@@ -231,32 +287,47 @@ impl HostKernel for Kernel {
     fn output(&self) -> &Shape { &self.output }
 
     fn eval(&self, heap: &mut Heap<'_>, input: Handle) -> Handle {
-        // A copy, at the widths corgi stores: it gives lanes, ends and tags to borrow by range.
-        let input = corgi::publish(heap, input).expect("a column within corgi's limits");
-        let args = Arg::new(input.root(), &self.args);
-        let rows = input.len();
+        let rows = heap.rows(&input);
+        let (literals, ends, args) = match &self.literals {
+            Some(types) => { let (literals, ends, args) = self.split(types, heap, input); (Some((literals, types)), ends, args) }
+            None => (None, vec![rows], input),
+        };
+        // Copies, at the widths corgi stores: they give lanes, ends and tags to borrow by range.
+        let mut publish = |column| corgi::publish(heap, column).expect("a column within corgi's limits");
+        let literals = literals.map(|(column, types)| (publish(column), types));
+        let literals = literals.as_ref().map(|(column, types)| Arg::new(column.root(), types));
+        let args = publish(args);
+        let args = Arg::new(args.root(), &self.args);
         let mut out = Out::new(&self.result, rows);
         // The rows that failed, in order.
         let mut failed = Vec::new();
 
-        // Ranges yet to run, the first last.
-        let mut todo: Vec<_> = (0..rows).step_by(ROWS).map(|a| a..rows.min(a + ROWS)).rev().collect();
+        // Batches yet to run, the first last.
+        let mut todo = Vec::new();
+        let mut from = 0;
+        for (run, &end) in ends.iter().enumerate() {
+            todo.extend((from..end).step_by(ROWS).map(|a| Batch { run, rows: a..end.min(a + ROWS) }));
+            from = end;
+        }
+        todo.reverse();
         let (mut instance, mut fresh) = self.shared.take();
-        while let Some(range) = todo.pop() {
-            let result = self.call(&mut instance, &args, range.clone(), &mut out);
+        while let Some(batch) = todo.pop() {
+            let result = self.call(&mut instance, literals.as_ref(), &args, &batch, &mut out);
             let was_fresh = std::mem::replace(&mut fresh, false);
             let Err(error) = result else { continue };
             // What failed may have left the instance in any state. Another decides.
             (instance, fresh) = (self.shared.fresh(), true);
-            if range.len() > 1 {
-                let middle = range.start + range.len() / 2;
-                todo.extend([middle..range.end, range.start..middle]);
-            } else if !was_fresh {
-                todo.push(range);
-            } else if self.shared.options.failure == Failure::Panic {
-                panic!("WebAssembly function `{}` failed on a row: {}", self.name(), text(error));
-            } else {
-                failed.push(range.start);
+            match error {
+                Error::Rows(_) if batch.rows.len() > 1 => {
+                    let Range { start, end } = batch.rows;
+                    let middle = start + (end - start) / 2;
+                    todo.extend([middle..end, start..middle].map(|half| Batch { rows: half, ..batch }));
+                }
+                _ if !was_fresh => todo.push(batch),
+                Error::Rows(e) | Error::Literals(e) if self.shared.options.failure == Failure::Panic => {
+                    panic!("WebAssembly function `{}` failed on a row: {}", self.name(), text(e));
+                }
+                _ => failed.extend(batch.rows),
             }
         }
         self.shared.put(instance);

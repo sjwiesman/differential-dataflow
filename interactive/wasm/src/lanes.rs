@@ -16,6 +16,16 @@ pub(crate) trait Sink {
     fn lane(&mut self, len: usize, width: usize, fill: impl FnOnce(&mut [u8]) -> Result<(), Failed>) -> Result<(), Failed>;
 }
 
+/// All the lanes in a row: bytes that only equal rows of one type share.
+impl Sink for Vec<u8> {
+    fn lane(&mut self, len: usize, width: usize, fill: impl FnOnce(&mut [u8]) -> Result<(), Failed>) -> Result<(), Failed> {
+        self.extend_from_slice(&(len as u64).to_le_bytes());
+        let start = self.len();
+        self.resize(start + len * width, 0);
+        fill(&mut self[start..])
+    }
+}
+
 /// An argument column, borrowed, from which any range of rows can be written.
 pub(crate) enum Arg<'a> {
     Int(IntLane<'a>),

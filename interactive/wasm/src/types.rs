@@ -18,17 +18,27 @@ impl Type {
             Type::List(t) => Shape::List(Box::new(t.shape())),
         }
     }
+
+    /// The types of a tuple's fields. `()` has none.
+    pub(crate) fn fields(&self) -> &[Type] { if let Type::Prod(ts) = self { ts } else { &[] } }
 }
 
-/// Read `arguments -> result`. The arguments are a tuple, or `()`.
-pub(crate) fn parse(text: &str) -> Result<(Type, Type), String> {
+/// The type of a function: of its literals if it takes any apart, its other arguments, and its result.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Signature { pub(crate) literals: Option<Type>, pub(crate) args: Type, pub(crate) result: Type }
+
+/// Read `arguments -> result`, or `literals -> arguments -> result`. All but the result are tuples, or `()`.
+pub(crate) fn parse(text: &str) -> Result<Signature, String> {
     let mut p = Parser { rest: text.trim_start(), depth: 0 };
     let parsed = (|| {
-        let args = p.ty()?;
-        if !matches!(args, Type::Unit | Type::Prod(_)) { return Err("the arguments must be in parentheses".into()); }
+        let mut args = p.ty()?;
         p.expect("->")?;
-        let result = p.ty()?;
-        if p.rest.is_empty() { Ok((args, result)) } else { Err(format!("unexpected `{}`", p.rest)) }
+        let mut result = p.ty()?;
+        let literals = if p.eat("->") { Some(std::mem::replace(&mut args, std::mem::replace(&mut result, p.ty()?))) } else { None };
+        if [Some(&args), literals.as_ref()].into_iter().flatten().any(|t| !matches!(t, Type::Unit | Type::Prod(_))) {
+            return Err("the arguments must be in parentheses".into());
+        }
+        if p.rest.is_empty() { Ok(Signature { literals, args, result }) } else { Err(format!("unexpected `{}`", p.rest)) }
     })();
     parsed.map_err(|e: String| format!("type `{text}`: {e}"))
 }
@@ -96,10 +106,12 @@ impl Parser<'_> {
 fn types_parse() {
     use Type::*;
     let text = || List(Box::new(Byte));
-    assert_eq!(parse("(int, List(byte)) -> float").unwrap(), (Prod(vec![Int, text()]), Float));
-    assert_eq!(parse("()->{int|()|(float)}").unwrap(), (Unit, Sum(vec![Int, Unit, Prod(vec![Float])])));
-    assert_eq!(parse("(Option(int)) -> Result(int, List(byte))").unwrap(), (Prod(vec![Sum(vec![Unit, Int])]), Sum(vec![Int, text()])));
-    for bad in ["", "int -> int", "(int)", "(int) -> int int", "(int,) -> int", "(int) -> List(int, int)", "(str) -> int", "(int -> int", "({}) -> int"] {
+    let plain = |args, result| Signature { literals: None, args, result };
+    assert_eq!(parse("(int, List(byte)) -> float").unwrap(), plain(Prod(vec![Int, text()]), Float));
+    assert_eq!(parse("()->{int|()|(float)}").unwrap(), plain(Unit, Sum(vec![Int, Unit, Prod(vec![Float])])));
+    assert_eq!(parse("(Option(int)) -> Result(int, List(byte))").unwrap(), plain(Prod(vec![Sum(vec![Unit, Int])]), Sum(vec![Int, text()])));
+    assert_eq!(parse("(List(byte)) -> (int, int) -> byte").unwrap(), Signature { literals: Some(Prod(vec![text()])), args: Prod(vec![Int, Int]), result: Byte });
+    for bad in ["", "int -> int", "(int)", "(int) -> int int", "(int,) -> int", "(int) -> List(int, int)", "(str) -> int", "(int -> int", "({}) -> int", "(int) -> int -> int", "int -> (int) -> int", "(int) -> (int) -> (int) -> int"] {
         assert!(parse(bad).is_err(), "{bad}");
     }
     assert!(parse(&format!("({}int) -> int", "(".repeat(100_000))).unwrap_err().ends_with("nested too deeply"));

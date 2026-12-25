@@ -2,13 +2,7 @@
 
 use std::collections::HashSet;
 
-use ddir_udf::{Parsed, Prepare, Prepared};
 use regex::Regex;
-
-pub struct Ids(HashSet<i64>);
-impl Prepare<Vec<i64>> for Ids {
-    fn prepare(ids: Vec<i64>) -> Self { Ids(ids.into_iter().collect()) }
-}
 
 ddir_udf::export! {
     /// Integer arithmetic the compiler can vectorize.
@@ -24,13 +18,17 @@ ddir_udf::export! {
     /// How alike two names are, from 0 to 1.
     pub fn jaro_winkler(a: &str, b: &str) -> f64 { strsim::jaro_winkler(a, b) }
 
-    /// Whether `pattern` matches anywhere in `text`, or what is wrong with it.
-    pub fn regex_match(text: &str, pattern: Parsed<Regex>) -> Result<bool, String> {
-        Ok(pattern.as_ref().map_err(|e| e.to_string())?.is_match(text))
+    /// Whether `pattern` matches anywhere in the text.
+    pub fn regex_match(pattern: &str) -> impl Fn(&str) -> bool {
+        let regex = Regex::new(pattern).unwrap();
+        move |text| regex.is_match(text)
     }
 
-    /// Whether `id` is in a list, which is hashed once.
-    pub fn one_of(id: i64, ids: Prepared<Ids, Vec<i64>>) -> bool { ids.0.contains(&id) }
+    /// Whether an id is in a list.
+    pub fn one_of(ids: &[i64]) -> impl Fn(i64) -> bool {
+        let ids: HashSet<i64> = ids.iter().copied().collect();
+        move |id| ids.contains(&id)
+    }
 
     /// The words of a text, in lower case.
     pub fn words(text: &str) -> Vec<String> { text.split_whitespace().map(str::to_lowercase).collect() }
