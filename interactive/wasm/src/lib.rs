@@ -48,9 +48,11 @@
 //!   a fresh instance.
 //!
 //! What is left to the author is that the function keeps no state that changes its answers. Memory
-//! outlives a call: an instance is reused until something in it fails.
-//! That includes work done once and kept, such as building a table: it counts against the first
-//! row only, so a row within that much of a limit could fail in one batch and not in another.
+//! outlives a call: an instance is reused until something in it fails. A module can use this to do
+//! work once, such as compiling a regex, but the work would count against the first row only, and a
+//! row within that much of its limit could fail in one batch and not in another. So `ddir:NAME` may
+//! return 0 instead of a result, when it has done such work. It is then called again with the same
+//! arguments, and the fuel it began with.
 
 mod kernel;
 mod lanes;

@@ -210,7 +210,14 @@ impl Kernel {
             Ok(())
         })?;
         let Instance { calls, store, memory, .. } = instance;
-        let at = calls[self.index].call(&mut *store, (n as u32, table))?;
+        let mut at = calls[self.index].call(&mut *store, (n as u32, table))?;
+        if at == 0 {
+            // It did work that it keeps. The rows get the fuel they would have had if the work had
+            // been done before, so whether they fail does not depend on who came first.
+            self.shared.refuel(store);
+            at = calls[self.index].call(&mut *store, (n as u32, table))?;
+            assert!(at != 0, "WebAssembly function `{}` returned no result, twice", self.name());
+        }
         // Not a failed row: nothing this function returns can be believed.
         out.read(n, &mut Lanes::new(memory.data(&*store), at))
             .unwrap_or_else(|e| panic!("WebAssembly function `{}` returned {e}", self.name()));

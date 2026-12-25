@@ -17,5 +17,6 @@ wasmtime = { version = "36", default-features = false, features = ["cranelift", 
 
 [dev-dependencies]
 timely = { workspace = true }
+regex = "1"
 strsim = "0.11"
 wat = "1"

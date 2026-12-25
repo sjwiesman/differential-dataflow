@@ -19,6 +19,30 @@ let scored = pairs | map((k, (a, b)) -> (k, (a, b) call jaro_winkler));   -- an 
 | `udf` | `ddir-udf`: write functions in Rust. |
 | `examples/udfs` | Example functions. A crate to copy. |
 
+## Work done once
+
+An argument that is the same for many rows, such as a pattern, a list of ids or some parameters, can
+be turned once into a value that is quicker to use:
+
+```rust
+pub struct Ids(HashSet<i64>);
+impl Prepare<Vec<i64>> for Ids {
+    fn prepare(ids: Vec<i64>) -> Self { Ids(ids.into_iter().collect()) }
+}
+ddir_udf::export! {
+    /// `(id, [3, 5, 8]) call one_of`
+    pub fn one_of(id: i64, ids: Prepared<Ids, Vec<i64>>) -> bool { ids.0.contains(&id) }
+
+    /// `Parsed<T>` is for any `T: FromStr`: `(text, "^a+$") call regex_match`
+    pub fn regex_match(text: &str, pattern: Parsed<Regex>) -> Result<bool, String> {
+        Ok(pattern.as_ref().map_err(|e| e.to_string())?.is_match(text))
+    }
+}
+```
+
+Each distinct argument is prepared once per instance of the module, of which there is about one per
+worker, and kept across batches. It does not have to be a literal.
+
 ## Try it
 
 ```sh
@@ -55,9 +79,14 @@ Nanoseconds per row, from `cargo run --release -p ddir-wasm --example bench` on 
 | `jaro_winkler`, over two names | 100 | 219 | 482 | 411 |
 | | 10,000 | 221 | 486 | 410 |
 | | 1,000,000 | 252 | 520 | 436 |
+| `regex_match`, a name and one pattern | 100 | 31 | 127 | 96 |
+| | 10,000 | 30 | 103 | 75 |
+| | 1,000,000 | 32 | 129 | 102 |
+| the same, with 10 patterns that take turns | 10,000 | | 268 | 209 |
 
 * A call costs one to two microseconds before its first row, which is most of the cost of a batch of a few rows.
 * Counting fuel adds about 5% to `mix`, 20% to `jaro_winkler` and 45% to `haversine`. Without it (`fuel: None`), a row that never ends holds its worker.
+* The first call with a pattern took 220 microseconds, and the next 9. The regex takes 22 to compile natively.
 * Each batch is copied into the module's memory and its results out of it.
 
 ## Limits

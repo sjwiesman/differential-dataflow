@@ -24,6 +24,7 @@ extern "C" fn alloc(bytes: usize) -> *const u8 {
 extern "C" fn reset() {
     ARGUMENTS.with_borrow_mut(Vec::clear);
     RESULT.take();
+    crate::prepared::trim();
 }
 
 pub fn describe<'a, A: Arg<'a>, R: Ret>() -> *const Lane {
@@ -35,10 +36,13 @@ pub fn describe<'a, A: Arg<'a>, R: Ret>() -> *const Lane {
 }
 
 /// # Safety
-/// `args` must be the lanes of a column of `A`, of `rows` rows, that live until the next reset.
+/// `args` must be the lanes of a column of `A`, of `rows` rows, that live until the next reset, and
+/// `'a` must end before it.
 #[inline(always)]
-pub unsafe fn run<'a, A: Arg<'a>, R: Ret<Column: 'static>>(rows: usize, args: *const Lane, f: impl Fn(A) -> R) -> *const Lane {
+pub unsafe fn run<'a, A: Arg<'a>, R: Ret<Column: 'static>>(_batch: &'a (), rows: usize, args: *const Lane, f: impl Fn(A) -> R) -> *const Lane {
     let column = unsafe { A::column(&mut Reader::new(args)) };
+    // What was prepared is kept. Ask to be called again, so that no row pays for it.
+    if crate::prepared::take_new() { return std::ptr::null(); }
     finish(R::collect(rows, |row| f(unsafe { A::get(&column, row) })))
 }
 

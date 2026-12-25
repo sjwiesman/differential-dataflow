@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ddir-udf = { path = "../../udf" }
+regex = "1"
 strsim = "0.11"
 
 [profile.release]

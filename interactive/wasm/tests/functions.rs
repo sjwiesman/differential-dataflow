@@ -12,6 +12,7 @@ fn module(functions: &[(&str, &str, &str)]) -> Vec<u8> {
     let mut text = String::from(r#"(module
         (memory (export "memory") 2)
         (global $top (mut i32) (i32.const 65536))
+        (global $kept (mut i32) (i32.const 0))
         (func $alloc (export "ddir:alloc") (param $n i32) (result i32) (local $at i32)
             (local.set $at (global.get $top))
             (global.set $top (i32.add (local.get $at) (i32.and (i32.add (local.get $n) (i32.const 7)) (i32.const -8))))
@@ -198,6 +199,25 @@ fn fuel_is_each_rows_own() {
     }
     // Every row just within.
     assert_eq!(options(&eval(&f, ints(&[vec![limit - 1; 500]]))), [Some(1); 500]);
+}
+
+/// Work that a module does once and keeps is not charged to the row that came first.
+#[test]
+fn kept_work_has_its_own_fuel() {
+    let spend = |n: usize| format!(r#"(local.set $n (i64.const {n}))
+        (loop $down (local.set $n (i64.sub (local.get $n) (i64.const 1))) (br_if $down (i64.gt_s (local.get $n) (i64.const 0))))"#);
+    let keep = |n| format!("(if (i32.eqz (global.get $kept)) (then {} (global.set $kept (i32.const 1)) (return (i32.const 0))))", spend(n));
+    let f = |once, always| {
+        let body = format!("{} {} {}", keep(once), spend(always), each("(i64.const 1)"));
+        one(&module(&[("f", "() -> int", &body)]), Options { fuel: Some(100_000), ..Options::default() })
+    };
+    // Each part takes well over half of the fuel. Neither may take more than all of it.
+    for (once, always, want) in [(9_000, 9_000, Some(1)), (50_000, 1, None), (1, 50_000, None)] {
+        let f = f(once, always);
+        for _ in 0..3 { assert_eq!(options(&eval(&f, |h| h.unit(2))), [want; 2], "{once}, {always}"); }
+    }
+    let never = one(&module(&[("f", "() -> int", "(i32.const 0)")]), Options::default());
+    assert!(panics(|| eval(&never, |h| h.unit(1))).contains("no result, twice"));
 }
 
 /// The same for memory: together these rows need more than one row may.

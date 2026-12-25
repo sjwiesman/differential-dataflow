@@ -15,9 +15,9 @@ fn example_functions_run_in_a_program() {
     assert!(status.success());
     let wasm = std::fs::read(format!("{dir}/target/wasm32-unknown-unknown/release/udfs.wasm")).unwrap();
     // Little fuel, so that the endless call ends soon.
-    let options = ddir_wasm::Options { fuel: Some(1_000_000), ..Default::default() };
+    let options = ddir_wasm::Options { fuel: Some(20_000_000), ..Default::default() };
     let names = ddir_wasm::register(&wasm, options).unwrap();
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 8);
 
     let program = lower::lower_tree(parse::pipe::parse(r#"
         let pairs = input 0 : (int, (int, int));
@@ -25,6 +25,9 @@ fn example_functions_run_in_a_program() {
         output "careless" = pairs | map((k, p) -> (k, p call careless));
         output "jaro" = pairs | map((k, _) -> (k, ("MARTHA", "MARHTA") call jaro_winkler));
         output "not_text" = pairs | map((k, (a, _)) -> (k, (a enlist, "x") call jaro_winkler));
+        output "literal" = pairs | map((k, _) -> (k, ("order-1234", "^[a-z]+-\d{4}$") call regex_match));
+        output "one_of" = pairs | map((k, (a, _)) -> (k, (a, [12, 14, 300]) call one_of));
+        output "varied" = pairs | map((k, (_, b)) -> (k, ("order", ((b, 0) gt, "^o", "(") select) call regex_match));
         output "words" = pairs | map((k, _) -> (k, " Hello  WORLD " call words));
         output "peak" = pairs | map((k, _) -> (k, ([1.5, 4.5, 2.5], FLOOR) call peak));
     "#.replace("FLOOR", "(5.0, 1) branch Option map_variant None (_ -> ())").as_str()));
@@ -45,6 +48,11 @@ fn example_functions_run_in_a_program() {
     assert!(rows("jaro")[0].starts_with("inject(1,0.961"), "{:?}", rows("jaro"));
     // 12 is ASCII, 200 alone is not UTF-8, and 300 is not a byte.
     assert_eq!(rows("not_text").iter().filter(|v| **v == none).count(), 2);
+    assert_eq!(rows("literal"), vec!["inject(1,inject(0,1))"; 3]);
+    assert_eq!(rows("one_of"), ["inject(1,0)", "inject(1,1)", "inject(1,1)"]);
+    // One pattern matches, and the other two rows' does not parse, which is an answer, not a failure.
+    assert_eq!(rows("varied")[0], "inject(1,inject(0,1))");
+    assert!(rows("varied")[1..].iter().all(|v| v.starts_with("inject(1,inject(1,list(")), "{:?}", rows("varied"));
     // Bytes: "hello" and "world".
     assert_eq!(rows("words")[0], "inject(1,list(list(104,101,108,108,111),list(119,111,114,108,100)))");
     let low: Vec<String> = "peak 4.5 is low".bytes().map(|b| b.to_string()).collect();

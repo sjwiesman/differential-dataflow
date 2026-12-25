@@ -24,6 +24,8 @@
 //! | `Vec<T>` | `List` | |
 //! | `()`, `(A, B)` | a tuple | up to eight fields |
 //! | `Option<T>`, `Result<T, E>` | the same | |
+//! | [`Prepared<T, A>`](Prepared) | as `A` | an argument, as a value computed once for each distinct `A` |
+//! | [`Parsed<T>`](Parsed) | `List(int)` of bytes | the same, for a `T` that parses from text |
 //!
 //! A panic fails the row it happens in, slowly: return an `Option` or `Result` for failures that
 //! are expected. The same arguments must always give the same result, so a function may not
@@ -31,6 +33,8 @@
 
 #[doc(hidden)]
 pub mod column;
+mod prepared;
+pub use prepared::{Parsed, Prepare, Prepared};
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub mod export;
@@ -50,7 +54,9 @@ macro_rules! export {
             // Safety: DDIR passes the lanes of the type that `describe` gives.
             #[export_name = concat!("ddir:", stringify!($name))]
             unsafe extern "C" fn run(rows: usize, args: *const $crate::export::Lane) -> *const $crate::export::Lane {
-                unsafe { $crate::export::run::<($($ty,)*), $ret>(rows, args, |($($arg,)*)| $name($($arg),*)) }
+                // Arguments borrow for as long as this local lives, so the function cannot ask to keep one.
+                let batch = ();
+                unsafe { $crate::export::run::<($($ty,)*), $ret>(&batch, rows, args, |($($arg,)*)| $name($($arg),*)) }
             }
         };
     )*};
