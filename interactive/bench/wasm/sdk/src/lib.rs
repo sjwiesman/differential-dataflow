@@ -1,5 +1,8 @@
-//! Typed columns and guest runtime for DDIR scalar UDFs.
+//! Rust authoring for DDIR scalar UDFs. See the SDK example crate for a complete module.
+//! Mark one inline module with `#[ddir_udf::module]`. Its `#[scalar]` functions
+//! are lifted into column loops. Its `#[vector]` functions receive whole columns.
 #![forbid(unsafe_code)]
+pub use ddir_udf_macros::module;
 
 #[doc(hidden)]
 pub mod abi;

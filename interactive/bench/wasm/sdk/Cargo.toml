@@ -5,4 +5,5 @@ edition = "2021"
 publish = false
 
 [dependencies]
+ddir-udf-macros = { path = "../sdk-macros" }
 bytemuck = "1"
