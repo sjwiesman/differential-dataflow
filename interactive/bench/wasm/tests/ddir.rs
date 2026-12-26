@@ -154,3 +154,52 @@ fn float_and_simd_tail() {
     }
     h.release(y);
 }
+
+#[test]
+fn negotiated_storage_and_fallback() {
+    use ddir_wasm_spike::Layout;
+    let score = package().bind("score", "score_fn", None).unwrap();
+    let flags = package().bind("matches", "flags", Some("^cat$")).unwrap();
+    assert_eq!(score.layout(), Layout::F64Pair);
+    assert_eq!(flags.layout(), Layout::BytesToU8);
+    assert_eq!(
+        package()
+            .bind("bounds", "bounds_fn", None)
+            .unwrap()
+            .layout(),
+        Layout::Generic
+    );
+    let mut h = corgi::Heap::new();
+    let a = h.f64(vec![2.; 8193]);
+    let b = h.f64(vec![12.; 8193]);
+    let x = h.prod([a, b]);
+    let saved = h.share(&x);
+    let first = score.eval(&mut h, x);
+    let a = h.f64(vec![0.; 3]);
+    let b = h.f64(vec![0.; 3]);
+    let x = h.prod([a, b]);
+    let second = score.eval(&mut h, x);
+    assert_eq!(h.floats(&second), [0.; 3]);
+    assert!(h.floats(&first).iter().eq(vec![5.; 8193].iter()));
+    let original = h.field_of(&saved, 0);
+    assert!(h.floats(&original).iter().all(|&x| x == 2.));
+    for v in [original, saved, first, second] {
+        h.release(v)
+    }
+    assert_eq!((score.calls(), score.generic_calls()), (3, 0));
+
+    let data = h.u8(b"catdog".to_vec());
+    let rows = h.list_stride(3, 2, data).unwrap();
+    let x = h.prod([rows]);
+    let first = flags.eval(&mut h, x);
+    assert_eq!((flags.calls(), flags.generic_calls()), (1, 0));
+    let data = h.i64(vec![355, 97, 116, 99, 97, 116]);
+    let rows = h.list_stride(3, 2, data).unwrap();
+    let x = h.prod([rows]);
+    let second = flags.eval(&mut h, x);
+    assert_eq!((flags.calls(), flags.generic_calls()), (2, 1));
+    assert_eq!(&*h.ints(&first), &[1, 0]);
+    assert_eq!(&*h.ints(&second), &[0, 1]);
+    h.release(first);
+    h.release(second);
+}

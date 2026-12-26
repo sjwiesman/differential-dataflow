@@ -1,7 +1,9 @@
-//! Core wasm32 guest for columnar scalar UDFs.
+//! Core wasm32 guest with optional pre-negotiated entry points.
 #![cfg(target_arch = "wasm32")]
 
 mod kernels;
+#[path = "../../sdk/src/layout.rs"]
+mod layout;
 use bytemuck::{cast_slice, cast_slice_mut, Pod};
 use regex::bytes::{Regex, RegexBuilder};
 use std::cell::RefCell;
@@ -203,6 +205,58 @@ pub extern "C" fn eval(n: u32, input: u32, output: u32) -> u32 {
         };
         let bytes: &mut [u8] = cast_slice_mut(&mut s.area);
         bytes[o..o + 16 * count].copy_from_slice(cast_slice(&d[..count]));
+        0
+    })
+}
+
+// The first column doubles as result storage. The host has already made a
+// private copy of the input, so this never changes a borrowed Corgi column.
+#[no_mangle]
+pub extern "C" fn eval_f64_pair_v1(n: u32) -> u32 {
+    pair(n, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn eval_f64_frame_v1(n: u32) -> u32 {
+    pair(n, layout::FRAME)
+}
+
+fn pair(n: u32, skip: usize) -> u32 {
+    STATE.with_borrow_mut(|s| {
+        let n = n as usize;
+        if n > layout::MAX_ROWS {
+            return 1;
+        }
+        match s.id {
+            9 => 0,
+            0 => {
+                let data: &mut [f64] = cast_slice_mut(&mut s.area[skip / 16..]);
+                let (a, b) = data.split_at_mut(layout::SECOND / 8);
+                for (x, y) in a[..n].iter_mut().zip(&b[..n]) {
+                    *x = 0.7 * *x + 0.3 * y;
+                }
+                0
+            }
+            _ => 4,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn eval_bytes_to_u8_v1(n: u32, len: u32) -> u32 {
+    STATE.with_borrow_mut(|s| {
+        let n = n as usize;
+        if n > layout::MAX_ROWS {
+            return 1;
+        }
+        let Some(re) = &s.re else { return 4 };
+        let area: &mut [u8] = cast_slice_mut(&mut s.area);
+        let (head, payload) = area.split_at_mut(layout::PAYLOAD);
+        let (ends, mask) = head.split_at_mut(layout::FLAGS);
+        let rows = rows(cast_slice(&ends[..4 * n]), &payload[..len as usize]);
+        for (flag, row) in mask[..n].iter_mut().zip(rows) {
+            *flag = re.is_match(row) as u8;
+        }
         0
     })
 }

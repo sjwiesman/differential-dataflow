@@ -1,5 +1,10 @@
 //! Experimental Wasm adapter for the upstream DDIR embedding API.
 mod abi;
+#[path = "../sdk/src/layout.rs"]
+mod layout;
+mod negotiated;
+use layout::MAX_ROWS;
+pub use negotiated::Layout;
 use corgi::{Handle, Heap, HostKernel, Lens, Shape};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -10,7 +15,6 @@ use wasmtime::{
     StoreLimitsBuilder, TypedFunc,
 };
 
-const MAX_ROWS: usize = 8192;
 const AREA: usize = 5 << 20;
 const FUEL: u64 = 500_000_000;
 pub const MAX_MODULE: usize = 16 << 20;
@@ -27,6 +31,10 @@ pub struct Signature {
     #[serde(default)]
     params: Vec<Shape>,
     pub result: Shape,
+    #[serde(default)]
+    layouts: Vec<String>,
+    #[serde(skip)]
+    selected: Layout,
 }
 fn product(args: &[Shape]) -> Shape {
     if args.is_empty() {
@@ -125,6 +133,9 @@ impl Package {
         for (export, n) in [("reserve", 1), ("prepare", 2), ("eval", 3)] {
             check_export(&module, export, n)?;
         }
+        for sig in functions.values_mut() {
+            sig.selected = Layout::select(sig, &module)?;
+        }
         let pkg = Arc::new(Self {
             module,
             functions,
@@ -150,6 +161,7 @@ impl Package {
         );
         let input = product(&sig.args);
         let k = Arc::new(Kernel {
+            layout: sig.selected,
             name: alias.into(),
             package: self.clone(),
             config: config.map(String::from),
@@ -164,6 +176,7 @@ impl Package {
     }
 }
 pub struct Kernel {
+    layout: Layout,
     name: String,
     package: Arc<Package>,
     config: Option<String>,
@@ -174,6 +187,8 @@ pub struct Kernel {
     workers: ThreadLocal<RefCell<Guest>>,
 }
 struct Guest {
+    entry: negotiated::Entry,
+    generic_calls: u64,
     store: Store<StoreLimits>,
     eval: TypedFunc<(u32, u32, u32), u32>,
     memory: Memory,
@@ -227,6 +242,8 @@ impl Kernel {
         let code = prepare.call(&mut store, (self.sig.id, base))?;
         ensure!(code == 0, "prepare rejected {} (status {code})", self.name);
         Ok(Guest {
+            entry: self.layout.resolve(&instance, &mut store)?,
+            generic_calls: 0,
             store,
             eval,
             memory,
@@ -238,11 +255,20 @@ impl Kernel {
         self.workers
             .get_or_try(|| self.instantiate().map(RefCell::new))
     }
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+    pub fn generic_calls(&self) -> u64 {
+        self.local().unwrap().borrow().generic_calls
+    }
     pub fn calls(&self) -> u64 {
         self.local().unwrap().borrow().calls
     }
     fn batch(&self, g: &mut Guest, h: &mut Heap, x: &Handle) -> Result<Handle> {
         let n = h.rows(x);
+        if let Some(y) = g.specialized(h, x, n, self.package.metered)? {
+            return Ok(y);
+        }
         let offset = g.base as usize;
         let area = &mut g.memory.data_mut(&mut g.store)[offset..][..AREA];
         let end = self.in_len + self.out_len;
@@ -262,6 +288,7 @@ impl Kernel {
             (n as u32, g.base, g.base + self.in_len as u32),
         )?;
         g.calls += 1;
+        g.generic_calls += 1;
         ensure!(status == 0, "guest status {status}");
         let y = abi::Reader {
             memory: g.memory.data(&g.store),
