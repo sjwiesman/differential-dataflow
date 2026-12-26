@@ -5,6 +5,9 @@
 
 An interpreted language (and runtime) for computation over continually changing collections.
 
+The [Wasm UDF experiment](bench/wasm/README.md) includes a Rust SDK,
+a standalone stdin driver and columnar benchmarks.
+
 ## Motivation
 
 This is a small language intended primarily for writing differential dataflows clearly.
