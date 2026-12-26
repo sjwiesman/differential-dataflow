@@ -1,3 +1,25 @@
 [workspace]
 members = ["guest"]
 resolver = "2"
+
+[package]
+name = "ddir-wasm-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+interactive = { path = "../.." }
+timely = { version = "0.32", default-features = false }
+corgi = { git = "https://github.com/frankmcsherry/WIP", rev = "ade1df0e4c46c9b06b3aa2cb4bb9a07ededfec7e", features = ["serde"] }
+wasmtime = { version = "=46.0.3", default-features = false, features = ["runtime", "cranelift", "std"] }
+wasmparser = "0.251"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thread_local = "1"
+bytemuck = "1"
+regex = "=1.13.2"
+
+[profile.release]
+debug = 0
