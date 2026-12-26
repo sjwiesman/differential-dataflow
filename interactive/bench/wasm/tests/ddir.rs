@@ -203,3 +203,143 @@ fn negotiated_storage_and_fallback() {
     h.release(first);
     h.release(second);
 }
+
+#[test]
+fn borrowed_float_chain_and_identity() {
+    use ddir_wasm_spike::Handoff::*;
+    let mut h = corgi::Heap::new();
+    for ml in ["(input,0.5) gt", "input", "(input,2.0) mul"] {
+        let k = package()
+            .bind_then("score", "consume", None, ml, Borrow)
+            .unwrap();
+        let control = package()
+            .bind_then("score", "baseline", None, ml, Copy)
+            .unwrap();
+        let empty = h.empty_for(k.input());
+        let out = k.run(&mut h, empty).unwrap();
+        assert_eq!(h.logical_shape(&out), *k.output());
+        h.release(out);
+        let mut saved = Vec::new();
+        for n in [1, 8193, 17] {
+            let a = h.f64((0..n).map(|i| ((i + n) % 5) as f64 * 0.25).collect());
+            let b = h.f64(vec![0.5; n]);
+            let x = h.prod([a, b]);
+            let y = h.share(&x);
+            let expected = control.run(&mut h, y).unwrap();
+            let actual = k.run(&mut h, x).unwrap();
+            saved.push((actual, expected));
+        }
+        assert_eq!(
+            (k.calls(), k.borrowed_calls(), control.borrowed_calls()),
+            (4, 4, 0)
+        );
+        for (v, expected) in saved {
+            assert_eq!(
+                corgi::publish(&mut h, v).unwrap(),
+                corgi::publish(&mut h, expected).unwrap()
+            );
+        }
+    }
+    assert!(package()
+        .bind_then("score", "bad", None, "(input,input)", Borrow)
+        .is_err());
+}
+#[test]
+fn borrowed_bytes_and_generic_fallback() {
+    use ddir_wasm_spike::Handoff::Borrow;
+    let k = package()
+        .bind_then("matches", "miss", Some("^cat$"), "(input,0) eq", Borrow)
+        .unwrap();
+    let mut h = corgi::Heap::new();
+    let data = h.u8(b"catdog".to_vec());
+    let lists = h.list_stride(3, 2, data).unwrap();
+    let x = h.prod([lists]);
+    let hit = k.run(&mut h, x).unwrap();
+    let data = h.i64(vec![355, 97, 116, 99, 97, 116]);
+    let lists = h.list_stride(3, 2, data).unwrap();
+    let x = h.prod([lists]);
+    let miss = k.run(&mut h, x).unwrap();
+    assert_eq!(
+        (k.calls(), k.borrowed_calls(), k.generic_calls()),
+        (2, 1, 1)
+    );
+    assert_eq!(&*h.ints(&hit), &[0, 1]);
+    assert_eq!(&*h.ints(&miss), &[1, 0]);
+    h.release(hit);
+    h.release(miss);
+    let version = package()
+        .bind_then("version", "v", None, "(input,1000) add", Borrow)
+        .unwrap();
+    let x = h.unit(3);
+    let y = version.run(&mut h, x).unwrap();
+    assert_eq!(&*h.ints(&y), &[1001; 3]);
+    h.release(y);
+}
+
+#[test]
+fn direct_predicates_preserve_corgi_order() {
+    use ddir_wasm_spike::Handoff::*;
+    let mut h = corgi::Heap::new();
+    let data = [
+        -0.,
+        0.,
+        1.,
+        -1.,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -f64::NAN,
+    ];
+    for pred in ["gt", "lt", "le", "ge", "eq", "ne"] {
+        let ml = format!("(input,0.0) {pred}");
+        let mut reference = None;
+        for mode in [Copy, Borrow, CopyDirect, Direct] {
+            let k = package()
+                .bind_then("transfer", "p", None, &ml, mode)
+                .unwrap();
+            assert_eq!(k.direct_comparison(), matches!(mode, CopyDirect | Direct));
+            let a = h.f64(data.to_vec());
+            let b = h.f64(vec![1.; data.len()]);
+            let x = h.prod([a, b]);
+            let y = k.run(&mut h, x).unwrap();
+            let result = h.ints(&y).into_owned();
+            assert_eq!(&result, reference.get_or_insert_with(|| result.clone()));
+            h.release(y);
+        }
+    }
+}
+
+#[test]
+fn borrowed_expression_across_workers() {
+    use ddir_wasm_spike::Handoff;
+    let k = package()
+        .bind_then(
+            "score",
+            "above_half",
+            None,
+            "(input,0.5) gt",
+            Handoff::Borrow,
+        )
+        .unwrap();
+    lambda::register(k.clone());
+    let program = lower::lower_tree(parse::pipe::parse(
+        r#"
+      output "answer" = input 0 : (int,(float,float))
+        | map((i,(a,b)) -> (i,(a,b) call above_half));
+    "#,
+    ));
+    assert_eq!(k.calls(), 0);
+    for workers in [1, 4] {
+        let rows = (0..16)
+            .map(|i| format!("{i} val=tuple({}.0,0.0)", i % 2))
+            .collect();
+        let out = server::evaluate(timely::Config::process(workers), &program, &[rows]);
+        let mut result = out["answer"].rows();
+        result.sort();
+        let mut expected = (0..16)
+            .map(|i| (i.to_string(), (i % 2).to_string(), 1))
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(result, expected);
+    }
+}

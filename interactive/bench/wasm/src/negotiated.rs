@@ -1,6 +1,6 @@
 //! Optional column layouts. The module advertises per-function capabilities.
 //! The host checks the logical signature and chooses an entry point once.
-use super::{Guest, Signature, AREA};
+use super::{Consumer, Guest, Signature, AREA};
 use crate::layout::{FLAGS, PAYLOAD, SECOND};
 use corgi::{Handle, Heap, IntLane, OffsRef, Shape};
 use wasmtime::{ensure, Instance, Module, Result, Store, StoreLimits, TypedFunc};
@@ -73,6 +73,7 @@ impl Guest {
         x: &Handle,
         n: usize,
         metered: bool,
+        consumer: Option<&Consumer>,
     ) -> Result<Option<Handle>> {
         let base = self.base as usize;
         match &self.entry {
@@ -93,7 +94,16 @@ impl Guest {
                 ensure!(status == 0, "pair guest status {status}");
                 // A call can grow memory. Reborrow, retaining only the offset.
                 let frame = &mut self.memory.data_mut(&mut self.store)[base..][..*skip + n * 8];
-                Ok(Some(h.f64(bytemuck::cast_slice(&frame[*skip..]).to_vec())))
+                if let Some(c) = consumer.filter(|c| c.mode.borrows() && *skip != 0) {
+                    let result = c.floats(h, frame, n)?;
+                    self.borrowed_calls += 1;
+                    return Ok(Some(result));
+                }
+                let y = h.f64(bytemuck::cast_slice(&frame[*skip..]).to_vec());
+                Ok(Some(match consumer {
+                    Some(c) => c.owned(h, y)?,
+                    None => y,
+                }))
             }
             Entry::Bytes(eval) => {
                 let col = h.field_of(x, 0);
@@ -125,7 +135,16 @@ impl Guest {
                 self.calls += 1;
                 ensure!(status == 0, "byte guest status {status}");
                 let flags = &self.memory.data(&self.store)[base + FLAGS..][..n];
-                Ok(Some(h.u8(flags.to_vec())))
+                if let Some(c) = consumer.filter(|c| c.mode.borrows()) {
+                    let result = c.bytes(h, flags)?;
+                    self.borrowed_calls += 1;
+                    return Ok(Some(result));
+                }
+                let y = h.u8(flags.to_vec());
+                Ok(Some(match consumer {
+                    Some(c) => c.owned(h, y)?,
+                    None => y,
+                }))
             }
         }
     }

@@ -1,5 +1,8 @@
 //! Experimental Wasm adapter for the upstream DDIR embedding API.
 mod abi;
+mod consume;
+use consume::Consumer;
+pub use consume::Handoff;
 #[path = "../sdk/src/layout.rs"]
 mod layout;
 mod negotiated;
@@ -150,6 +153,27 @@ impl Package {
         alias: &str,
         config: Option<&str>,
     ) -> Result<Arc<Kernel>> {
+        self.bind_with(name, alias, config, true, None)
+    }
+    /// Apply a compiled Corgi expression to each guest result batch.
+    pub fn bind_then(
+        self: &Arc<Self>,
+        name: &str,
+        alias: &str,
+        config: Option<&str>,
+        ml: &str,
+        mode: Handoff,
+    ) -> Result<Arc<Kernel>> {
+        self.bind_with(name, alias, config, true, Some((ml, mode)))
+    }
+    fn bind_with(
+        self: &Arc<Self>,
+        name: &str,
+        alias: &str,
+        config: Option<&str>,
+        negotiate: bool,
+        then: Option<(&str, Handoff)>,
+    ) -> Result<Arc<Kernel>> {
         let sig = self
             .functions
             .get(name)
@@ -160,8 +184,18 @@ impl Package {
             "wrong static parameters"
         );
         let input = product(&sig.args);
+        let consumer = then
+            .map(|(ml, mode)| Consumer::new(&sig.result, ml, mode))
+            .transpose()?;
         let k = Arc::new(Kernel {
-            layout: sig.selected,
+            consumer,
+            layout: if then.is_some() && sig.layouts.iter().any(|s| s == "f64_frame_v1") {
+                Layout::F64Frame
+            } else if negotiate {
+                sig.selected
+            } else {
+                Layout::Generic
+            },
             name: alias.into(),
             package: self.clone(),
             config: config.map(String::from),
@@ -176,6 +210,7 @@ impl Package {
     }
 }
 pub struct Kernel {
+    consumer: Option<Consumer>,
     layout: Layout,
     name: String,
     package: Arc<Package>,
@@ -189,6 +224,7 @@ pub struct Kernel {
 struct Guest {
     entry: negotiated::Entry,
     generic_calls: u64,
+    borrowed_calls: u64,
     store: Store<StoreLimits>,
     eval: TypedFunc<(u32, u32, u32), u32>,
     memory: Memory,
@@ -244,6 +280,7 @@ impl Kernel {
         Ok(Guest {
             entry: self.layout.resolve(&instance, &mut store)?,
             generic_calls: 0,
+            borrowed_calls: 0,
             store,
             eval,
             memory,
@@ -258,6 +295,14 @@ impl Kernel {
     pub fn layout(&self) -> Layout {
         self.layout
     }
+    pub fn borrowed_calls(&self) -> u64 {
+        self.local().unwrap().borrow().borrowed_calls
+    }
+    pub fn direct_comparison(&self) -> bool {
+        self.consumer
+            .as_ref()
+            .is_some_and(|c| c.comparison.is_some())
+    }
     pub fn generic_calls(&self) -> u64 {
         self.local().unwrap().borrow().generic_calls
     }
@@ -266,7 +311,7 @@ impl Kernel {
     }
     fn batch(&self, g: &mut Guest, h: &mut Heap, x: &Handle) -> Result<Handle> {
         let n = h.rows(x);
-        if let Some(y) = g.specialized(h, x, n, self.package.metered)? {
+        if let Some(y) = g.specialized(h, x, n, self.package.metered, self.consumer.as_ref())? {
             return Ok(y);
         }
         let offset = g.base as usize;
@@ -296,7 +341,10 @@ impl Kernel {
             remaining: 16 << 20,
         }
         .column(h, &self.sig.result, n)?;
-        Ok(y)
+        match &self.consumer {
+            Some(c) => c.owned(h, y),
+            None => Ok(y),
+        }
     }
     pub fn run(&self, h: &mut Heap, x: Handle) -> Result<Handle> {
         let n = h.rows(&x);
@@ -367,7 +415,9 @@ impl HostKernel for Kernel {
         &self.input
     }
     fn output(&self) -> &Shape {
-        &self.sig.result
+        self.consumer
+            .as_ref()
+            .map_or(&self.sig.result, |c| &c.output)
     }
     fn eval(&self, h: &mut Heap, x: Handle) -> Handle {
         let n = h.rows(&x);
