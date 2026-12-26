@@ -10,3 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 regex = "=1.13.2"
 bytemuck = "1"
+
+[features]
+boundary = []

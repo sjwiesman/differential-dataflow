@@ -8,6 +8,8 @@ mod layout;
 mod negotiated;
 use layout::MAX_ROWS;
 pub use negotiated::Layout;
+#[cfg(test)]
+mod boundary;
 use corgi::{Handle, Heap, HostKernel, Lens, Shape};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -225,6 +227,8 @@ struct Guest {
     entry: negotiated::Entry,
     generic_calls: u64,
     borrowed_calls: u64,
+    #[cfg(test)]
+    instance: Instance,
     store: Store<StoreLimits>,
     eval: TypedFunc<(u32, u32, u32), u32>,
     memory: Memory,
@@ -281,6 +285,8 @@ impl Kernel {
             entry: self.layout.resolve(&instance, &mut store)?,
             generic_calls: 0,
             borrowed_calls: 0,
+            #[cfg(test)]
+            instance,
             store,
             eval,
             memory,

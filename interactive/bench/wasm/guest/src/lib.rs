@@ -209,6 +209,9 @@ pub extern "C" fn eval(n: u32, input: u32, output: u32) -> u32 {
     })
 }
 
+#[cfg(feature = "boundary")]
+mod boundary;
+
 // The first column doubles as result storage. The host has already made a
 // private copy of the input, so this never changes a borrowed Corgi column.
 #[no_mangle]
