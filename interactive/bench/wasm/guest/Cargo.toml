@@ -1,0 +1,12 @@
+[package]
+name = "tools-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+regex = "=1.13.2"
+bytemuck = "1"
