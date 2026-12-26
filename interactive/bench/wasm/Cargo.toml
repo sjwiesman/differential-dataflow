@@ -1,5 +1,5 @@
 [workspace]
-members = ["guest"]
+members = ["guest", "sdk"]
 resolver = "2"
 
 [package]
